@@ -192,8 +192,8 @@ async def test_missing_key_refuses_every_paid_entry_without_fallback():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('final_count',[1,100])
-async def test_slow_consumer_does_not_pause_upstream_read_or_pcm_send(monkeypatch,final_count):
+@pytest.mark.parametrize(('final_count', 'stall'), [(1, False), (100, False), (100, True)])
+async def test_slow_consumer_does_not_pause_upstream_read_or_pcm_send(monkeypatch,final_count,stall):
     task='a'*32;sent=[];finished=asyncio.Event();final_read=asyncio.Event();bounded=asyncio.Event();closed=[]
     monkeypatch.setattr(module.uuid,'uuid4',lambda:SimpleNamespace(hex=task))
     class Socket:
@@ -218,7 +218,8 @@ async def test_slow_consumer_does_not_pause_upstream_read_or_pcm_send(monkeypatc
     frames=[i.to_bytes(2,'little')*320 for i in range(10)]
     async def audio():
         for frame in frames:yield frame
-    metrics={};stream=AliyunProvider(config()).stream_asr(audio(),metrics=metrics)
+    provider_config = config(asr_finish_timeout_seconds=0.5) if stall else config()
+    metrics={};stream=AliyunProvider(provider_config).stream_asr(audio(),metrics=metrics)
     first=await anext(stream)
     assert not first['final']
     # Deliberately do not request the next yield until socket read/send finished.
@@ -228,9 +229,22 @@ async def test_slow_consumer_does_not_pause_upstream_read_or_pcm_send(monkeypatc
         await asyncio.wait_for(bounded.wait(),1)
         # 64 queued finals + one fetched/being decoded in the reader + partial.
         assert 65<=metrics['transcript_events']<=66
-    rest=[e async for e in stream]
-    assert len(rest)==final_count and all(e['final'] for e in rest)
-    assert [e['sentence_id'] for e in rest]==[str(i) for i in range(1,final_count+1)]
+    if stall:
+        # The consumer resumes only after the fixed finish deadline. Already
+        # queued finals must be yielded before the reader raises its error.
+        await asyncio.sleep(0.65)
+        rest = []
+        with pytest.raises(ProviderError) as err:
+            async for event in stream:
+                rest.append(event)
+        assert err.value.code == 'asr_result_backlog'
+        assert metrics['asr_final_received'] == 65
+        expected_count = 64
+    else:
+        rest = [e async for e in stream]
+        expected_count = final_count
+    assert len(rest)==expected_count and all(e['final'] for e in rest)
+    assert [e['sentence_id'] for e in rest]==[str(i) for i in range(1,expected_count+1)]
     assert [v for v in sent if isinstance(v,bytes)]==frames
     assert metrics['sent_audio_ms']==200 and closed==[True]
 

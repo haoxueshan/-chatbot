@@ -1,5 +1,8 @@
 """Keep certificate-store I/O off the realtime event loop; TLS stays verified."""
 import asyncio
+from collections import deque
+from math import ceil
+from time import monotonic
 import os
 import ssl
 import threading
@@ -15,20 +18,72 @@ PCM_FRAME_BYTES = 640
 PCM_QUEUE_BYTES = 2000 * PCM_BYTES_PER_MS
 
 
+class CaptureTransportMetrics(dict):
+    """Numeric metrics remain serializable; the observer is capture-local."""
+
+    def __init__(self, on_pcm_sent):
+        super().__init__()
+        self.on_pcm_sent = on_pcm_sent
+
+
+def record_pcm_sent(metrics, size, wait_ms):
+    """Local socket write completed. This is not a provider acknowledgement."""
+    metrics['upstream_sent_pcm_bytes'] = metrics.get('upstream_sent_pcm_bytes', 0) + size
+    metrics['sent_audio_ms'] = metrics['upstream_sent_pcm_bytes'] / PCM_BYTES_PER_MS
+    if isinstance(metrics, CaptureTransportMetrics):
+        metrics.on_pcm_sent(sent=size, wait_ms=wait_ms)
+
+
 class ASRResultQueue(asyncio.Queue):
-    """Measure existing bounded FIFO; no token/final dropping or reordering."""
-    def __init__(self,metrics):
+    """One provider task's bounded FIFO of adapter-normalized snapshots."""
+    def __init__(self,metrics,*,clock=monotonic):
         super().__init__(maxsize=64);self.metrics=metrics
-        metrics.update(asr_result_queue_size=0,asr_result_queue_peak=0,asr_partial_coalesced=0)
+        self._clock = clock
+        self._enqueued_at = deque(maxlen=self.maxsize)
+        self._wait_samples_ms = deque(maxlen=128)
+        metrics.update(asr_result_queue_size=0,asr_result_queue_peak=0,asr_partial_coalesced=0,
+                       asr_result_queue_blocked_ms=0.0,asr_result_queue_wait_p95_ms=None)
+
+    def _put(self, value):
+        super()._put(value)
+        self._enqueued_at.append(self._clock())
     async def put(self,value):
-        key='asr_final_received' if value.get('final') else 'asr_partial_received'
-        self.metrics[key]=self.metrics.get(key,0)+1
-        await super().put(value)
+        final=value.get('final')
+        if type(final) is bool:
+            key='asr_final_received' if final else 'asr_partial_received'
+            self.metrics[key]=self.metrics.get(key,0)+1
+        if self.full() and self._partial_identity(value) is not None:
+            # No await here: only the unconsumed tail can be replaced. A
+            # different sentence, final or control message is an order barrier.
+            if self._partial_identity(self._queue[-1]) == self._partial_identity(value):
+                self._queue[-1]=value
+                self._enqueued_at[-1]=self._clock()
+                self.metrics['asr_partial_coalesced']+=1
+                return
+        blocked_at = self._clock() if self.full() else None
+        try:
+            await super().put(value)
+        finally:
+            if blocked_at is not None:
+                self.metrics['asr_result_queue_blocked_ms'] += (self._clock() - blocked_at) * 1000
         self.metrics['asr_result_queue_size']=self.qsize()
         self.metrics['asr_result_queue_peak']=max(self.metrics['asr_result_queue_peak'],self.qsize())
-    def get_nowait(self):
-        value=super().get_nowait()
+    @staticmethod
+    def _partial_identity(value):
+        if (value.get('final') is False and isinstance(value.get('sentence_id'),str)
+                and value['sentence_id'] and isinstance(value.get('text'),str)
+                and value['text'].strip() and 'type' not in value):
+            return value.get('stream_id'),value['sentence_id']
+        return None
+
+    def _get(self):
+        value=super()._get()
+        self._wait_samples_ms.append((self._clock() - self._enqueued_at.popleft()) * 1000)
+        ordered = sorted(self._wait_samples_ms)
+        self.metrics['asr_result_queue_wait_p95_ms'] = ordered[ceil(.95 * len(ordered)) - 1]
         self.metrics['asr_result_queue_size']=self.qsize()
+        if value.get('final') is False:
+            self.metrics['asr_partial_consumed']=self.metrics.get('asr_partial_consumed',0)+1
         return value
 
 
@@ -47,12 +102,20 @@ async def blocking_call(function, *args):
     Only ordered transactions, batches or fixed maintenance loops use this.
     """
     task = asyncio.create_task(asyncio.to_thread(function, *args))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        # A write failure must remain visible even if cleanup requested cancel.
-        await task
-        raise
+    cancellation = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            # A second stop/disconnect must not cancel the join either.
+            cancellation = exc
+
+    # Retrieve the worker outcome first: cancellation must not mask a failed
+    # commit or write. Only now may the caller release the underlying resource.
+    result = task.result()
+    if cancellation is not None:
+        raise cancellation
+    return result
 
 
 def _load_context(key):

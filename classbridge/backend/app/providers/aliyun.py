@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 import httpx
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus, InvalidMessage, ConnectionClosed
-from app.providers.transport import tls_context, ASRResultQueue, safe_provider_code
+from app.providers.transport import tls_context, ASRResultQueue, safe_provider_code, record_pcm_sent
 
 
 from app.providers.errors import ProviderError
@@ -260,8 +260,7 @@ class AliyunProvider:
                                             diagnostics={'timeout_phase':'audio_send'}) from exc
                                     raise
                                 else:
-                                    metrics['sent_audio_ms']+=len(frame)/32
-                                    metrics['upstream_sent_pcm_bytes']=metrics.get('upstream_sent_pcm_bytes',0)+len(frame)
+                                    record_pcm_sent(metrics, len(frame), (time.monotonic()-stamp)*1000)
                                     metrics['upstream_audio_messages']=metrics.get('upstream_audio_messages',0)+1
                                     metrics['last_send_monotonic']=time.monotonic()
                                 finally:
@@ -338,7 +337,17 @@ class AliyunProvider:
                         normalized['received_monotonic'] = time.monotonic()
                         metrics['last_transcript_monotonic']=normalized['received_monotonic']
                         metrics['transcript_events']=metrics.get('transcript_events',0)+1
-                        await results.put(normalized)
+                        if results.full():
+                            try:
+                                async with asyncio.timeout(remaining()):
+                                    await results.put(normalized)
+                            except TimeoutError as exc:
+                                raise ProviderError(
+                                    'asr_result_backlog',
+                                    '识别结果队列持续满载，当前结果未能入队；未自动重试。',
+                                ) from exc
+                        else:
+                            await results.put(normalized)
 
                 sender=asyncio.create_task(send_audio())
                 reader=asyncio.create_task(receive_results())

@@ -32,7 +32,7 @@ test('first request remains streaming; timestamp-only source versions never clea
 });
 
 for (const language of Object.keys(translationLanguages) as TargetLanguage[]) {
-  test(`${language}: 30 seconds of growth buffers replacements and restores one authoritative final`,()=>{
+  test(`${language}: 30 seconds of growth shows readable replacements and restores one authoritative final`,()=>{
     let s=initialTranscript('lesson',[],[],language);
     const text=language==='ko' ? 'I have a question.' : source;
     s=applyEvent(s,partial({text,target_language:language}));
@@ -44,12 +44,17 @@ for (const language of Object.keys(translationLanguages) as TargetLanguage[]) {
       s=applyEvent(s,partial({text:grown,source_revision:second,end_ms:second*1000}));
       if (second%5) { assert.equal(orderedSegments(s)[0].translation,displayed);continue; }
       request++;
-      for(const token of ['', '中', 'unfinished text much longer than previous completed snapshot']) {
+      for(const [token, expected] of [
+        ['', displayed],
+        ['中', displayed],
+        ['unfinished but readable phrase', 'unfinished but readable phrase'],
+      ]) {
         const sources=s.sources;
         s=applyEvent(s,preview({target_language:language,source_revision:second,preview_request_id:request,
           preview_source_text:grown,preview_complete:false,translation:token}));
         assert.equal(s.sources,sources);
-        assert.equal(orderedSegments(s)[0].translation,displayed);
+        assert.equal(orderedSegments(s)[0].translation,expected);
+        assert.equal(orderedSegments(s)[0].translation_final,false);
         const fallback=s.translations['stream:1'].fallback_preview!;
         assert.ok(fallback.preview_complete);
         assert.ok(!('fallback_preview' in fallback));
@@ -62,7 +67,7 @@ for (const language of Object.keys(translationLanguages) as TargetLanguage[]) {
           preview_request_id:request,translation:'invalid',...invalid}));
         // Foreign-stream metadata can be buffered as an orphan, but never changes this sentence.
         assert.equal(s.translations['stream:1'],identity['stream:1']);
-        assert.equal(orderedSegments(s)[0].translation,displayed);
+        assert.equal(orderedSegments(s)[0].translation,expected);
       }
       displayed=`complete-${request}`;changes++;
       const complete=preview({target_language:language,source_revision:second,preview_source_text:grown,
@@ -109,7 +114,28 @@ test('incompatible rewrite invalidates fallback immediately and streams the new 
   }
 });
 
-test('replacement stays buffered even when its first or later tokens exceed the completed preview',()=>{
+test('an exact-input replacement can display a shorter readable phrase before completion and roll back on failure',()=>{
+  let s=applyEvent(initialTranscript('lesson'),partial());
+  const previous='今天这堂课将学习检索增强生成。';
+  s=applyEvent(s,preview({preview_source_text:source,translation:previous}));
+  const request={preview_request_id:2,preview_source_text:source,preview_complete:false};
+  s=applyEvent(s,preview({...request,translation:''}));
+  assert.equal(orderedSegments(s)[0].translation,previous);
+  s=applyEvent(s,preview({...request,translation:'学习 RAG'}));
+  const visible=orderedSegments(s)[0];
+  assert.equal(visible.translation,'学习 RAG');
+  assert.equal(visible.preview_request_id,2);
+  assert.equal(visible.translation_final,false);
+  s=applyEvent(s,preview({preview_request_id:1,preview_source_text:source,translation:'迟到的旧译文'}));
+  assert.equal(orderedSegments(s)[0].translation,'学习 RAG');
+  s=applyEvent(s,e('processing.failed',{...request,task_kind:'translate',message:'mock timeout'}));
+  const failed=orderedSegments(s)[0];
+  assert.equal(failed.translation,previous);
+  assert.equal(failed.translation_status,'failed');
+  assert.equal(failed.text,source);
+});
+
+test('a readable first or later snapshot becomes visible without waiting for completion',()=>{
   for (const tokens of [['更长的新请求首个中间文本'],['今','今天这段新译文已经比旧译文长很多']]) {
     let s=applyEvent(applyEvent(initialTranscript('lesson'),partial()),preview({translation:'旧完整译文'}));
     const grown=source+' 다음으로 모델을 살펴보겠습니다.';
@@ -117,7 +143,8 @@ test('replacement stays buffered even when its first or later tokens exceed the 
     const sources=s.sources;
     for (const text of tokens) {
       s=applyEvent(s,preview({source_revision:2,preview_source_text:grown,preview_request_id:2,preview_complete:false,translation:text}));
-      assert.equal(orderedSegments(s)[0].translation,'旧完整译文');
+      assert.equal(orderedSegments(s)[0].translation,text === '今' ? '旧完整译文' : text);
+      assert.equal(orderedSegments(s)[0].translation_final,false);
       assert.equal(s.translations['stream:1'].preview_request_id,2);
       assert.equal(s.translations['stream:1'].text,text);
       assert.equal(s.sources,sources);

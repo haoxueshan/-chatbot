@@ -8,7 +8,7 @@ from collections import deque
 from websockets.asyncio.client import connect as WebSocketConnect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 from app.providers.errors import ProviderError, classify_status
-from app.providers.transport import tls_context, ASRResultQueue
+from app.providers.transport import tls_context, ASRResultQueue, record_pcm_sent
 
 ENDPOINT='wss://stt-rt.soniox.com/transcribe-websocket'
 
@@ -181,8 +181,7 @@ class SonioxASRAdapter:
                             raise
                         else:
                             metrics['last_send_monotonic']=time.monotonic()
-                            metrics['sent_audio_ms']+=len(frame)/32
-                            metrics['upstream_sent_pcm_bytes']=metrics.get('upstream_sent_pcm_bytes',0)+len(frame)
+                            record_pcm_sent(metrics, len(frame), (time.monotonic()-stamp)*1000)
                         finally:
                             metrics['send_wait_ms']=int((time.monotonic()-stamp)*1000)
                             metrics['upstream_inflight_pcm_bytes']=0;metrics.pop('send_started_monotonic',None)

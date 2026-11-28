@@ -12,6 +12,136 @@ from app.ws.live import LiveCapture
 from app.models import Event
 
 
+def snapshot(text, *, sid='1', stream='s', final=False):
+    return dict(stream_id=stream, sentence_id=sid, text=text, final=final)
+
+
+@pytest.mark.asyncio
+async def test_full_fifo_coalesces_only_unconsumed_partial_tail():
+    metrics = {}
+    queue = transport.ASRResultQueue(metrics)
+    events = [snapshot(str(i)) for i in range(100)]
+    for event in events:
+        await asyncio.wait_for(queue.put(event), 1)
+    assert queue.qsize() == metrics['asr_result_queue_peak'] == 64
+    assert metrics['asr_partial_received'] == 100
+    assert metrics['asr_partial_coalesced'] == 36
+    assert [queue.get_nowait() for _ in range(64)] == events[:63] + events[-1:]
+    assert events[63]['text'] == '63'
+    assert metrics['asr_partial_consumed'] == 64
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tail,incoming', [
+    (snapshot('first'), snapshot('second', sid='2')),
+    (snapshot('old'), snapshot('new', stream='new-task')),
+    (snapshot('partial'), snapshot('confirmed', final=True)),
+    (snapshot('confirmed', final=True), snapshot('late partial')),
+    (snapshot('confirmed', final=True), snapshot('revision', final=True)),
+    (dict(type='finished'), snapshot('late')),
+])
+async def test_nonreplaceable_queue_boundary_waits_and_preserves_fifo(tail, incoming):
+    queue = transport.ASRResultQueue({})
+    prefix = [snapshot(str(i), sid=str(i + 2), final=True) for i in range(63)]
+    for event in [*prefix, tail]:
+        await queue.put(event)
+    pending = asyncio.create_task(queue.put(incoming))
+    try:
+        await asyncio.sleep(0)
+        assert not pending.done()
+        assert queue.get_nowait() == prefix[0]
+        await asyncio.wait_for(pending, 1)
+        assert [queue.get_nowait() for _ in range(64)] == [*prefix[1:], tail, incoming]
+        assert queue.metrics['asr_partial_coalesced'] == 0
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_result_queue_waits_distinguish_admission_from_residence():
+    clock = [0.]
+    metrics = {}
+    queue = transport.ASRResultQueue(metrics, clock=lambda: clock[0])
+    assert metrics['asr_result_queue_wait_p95_ms'] is None
+    for i in range(queue.maxsize):
+        await queue.put(snapshot(str(i), final=True))
+    pending = asyncio.create_task(queue.put(snapshot('cancelled', final=True)))
+    await asyncio.sleep(0)
+    assert not pending.done()
+    clock[0] = .25
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert metrics['asr_result_queue_blocked_ms'] == 250
+    for i in range(queue.maxsize):
+        assert await queue.get() == snapshot(str(i), final=True)
+    assert metrics['asr_result_queue_wait_p95_ms'] == 250
+    for i in range(128):
+        await queue.put(snapshot(str(i)))
+        queue.get_nowait()
+    assert metrics['asr_result_queue_wait_p95_ms'] == 0
+    assert metrics['asr_result_queue_blocked_ms'] == 250
+
+
+@pytest.mark.asyncio
+async def test_coalesced_snapshot_wait_starts_when_replacement_arrives():
+    clock = [0.]
+    metrics = {}
+    queue = transport.ASRResultQueue(metrics, clock=lambda: clock[0])
+    # Repeat so replacements exceed 5% of sampled events. All other events
+    # leave immediately; an inherited timestamp would make P95 one second.
+    for _ in range(8):
+        for i in range(queue.maxsize):
+            await queue.put(snapshot(str(i)))
+        clock[0] += 1
+        await queue.put(snapshot('replacement'))
+        for _ in range(queue.maxsize - 1):
+            queue.get_nowait()
+        assert await queue.get() == snapshot('replacement')
+        # Drain timestamps for the prefix were one second, so verify the
+        # replacement's individual sample rather than inferring it from P95.
+        assert queue._wait_samples_ms[-1] == 0
+    assert metrics['asr_partial_coalesced'] == 8
+    assert metrics['asr_result_queue_blocked_ms'] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('backpressure', [False, True])
+async def test_revised_term_needs_independent_stable_prefix_sample(backpressure):
+    from app.services.stable_prefix import StablePrefixProcessor
+
+    processor = StablePrefixProcessor(min_stable_seconds=.25)
+    queue = transport.ASRResultQueue({})
+
+    async def consume_partial(at):
+        event = await queue.get()
+        return processor.update(event['stream_id'], event['sentence_id'], event['text'], at)
+
+    await queue.put(snapshot('오늘은 Encoder 구조'))
+    await consume_partial(0)
+    await queue.put(snapshot('오늘은 Encoder 구조를'))
+    assert (await consume_partial(.5)).stable_preview == '오늘은 Encoder '
+
+    if backpressure:
+        for i in range(queue.maxsize - 1):
+            await queue.put(snapshot('다른 문장', sid=f'other-{i}', final=True))
+    await queue.put(snapshot('오늘은 Decoder 구조'))
+    await queue.put(snapshot('오늘은 Decoder 구조를'))
+    if backpressure:
+        for i in range(queue.maxsize - 1):
+            assert (await queue.get())['sentence_id'] == f'other-{i}'
+    else:
+        assert (await consume_partial(1)).stable_preview == '오늘은 '
+
+    revised = await consume_partial(1.5)
+    assert revised.stable_preview == ('오늘은 ' if backpressure else '오늘은 Decoder ')
+    assert not revised.is_final
+    assert queue.metrics['asr_partial_coalesced'] == int(backpressure)
+    await queue.put(snapshot('오늘은 Decoder 구조를 설명합니다'))
+    assert (await consume_partial(2)).stable_preview.startswith('오늘은 Decoder ')
+
+
 @pytest.mark.asyncio
 async def test_subtitle_send_wait_measures_failure_without_logging_content(monkeypatch):
     import app.ws.live as live
@@ -143,6 +273,14 @@ async def test_pcm_jitter_budget_order_and_full_stop(factory,delay_ms,monkeypatc
         with factory() as db:
             errors=db.query(Event).filter_by(type='processing.failed').all()
             assert len(errors)==1 and errors[0].payload['code']=='audio_backlog'
+            snapshot=errors[0].payload['diagnostics']
+            assert snapshot['limit_reason']=='audio_duration_limit'
+            assert snapshot['limit_reasons']==['audio_duration_limit']
+            assert snapshot['frame_bytes']==640
+            assert snapshot['queued_audio_ms']==2000
+            assert snapshot['outstanding_audio_ms']==2020
+            assert snapshot['server_queue_max_ms']==2020
+            assert snapshot['rejected_pcm_bytes']==640
     else:release.set();await c.stop()
     await c.stop() # idempotent; no extra close/failure
     assert sent==frames and c.queued_bytes==0
@@ -150,6 +288,36 @@ async def test_pcm_jitter_budget_order_and_full_stop(factory,delay_ms,monkeypatc
     assert sum(len(f)//2 for f in sent)==len(frames)*320
     assert c.task.done()
     assert c.diagnostics()['queue_frames']==0
+
+
+@pytest.mark.asyncio
+async def test_ready_commit_failure_does_not_enable_ingress(factory, monkeypatch):
+    from sqlalchemy import event
+    import app.ws.live as live
+
+    with factory() as db:
+        row = seed(db, mode='real')
+        row.retain_audio = False
+        db.commit()
+
+    def failing_session():
+        db = factory()
+
+        @event.listens_for(db, 'before_commit')
+        def fail_commit(session):
+            raise RuntimeError('injected ready commit failure')
+
+        return db
+
+    capture = LiveCapture(AsyncMock(), 'lesson', 'alice')
+    capture.stream_id = 'stream'
+    capture.mode = 'real'
+    monkeypatch.setattr(live, 'SessionLocal', failing_session)
+    with pytest.raises(RuntimeError, match='injected ready commit failure'):
+        await capture.mark_ready()
+    assert not capture.ready
+    with factory() as db:
+        assert not any(e.payload.get('ready') for e in db.query(Event).all())
 
 
 @pytest.mark.asyncio

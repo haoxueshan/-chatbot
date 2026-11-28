@@ -1,6 +1,7 @@
 """Provider-independent transcript boundary; offset is applied exactly once."""
 import math
 from dataclasses import dataclass
+from typing import Literal
 from sqlalchemy import select, literal
 from app.providers.errors import ProviderError
 from app.models import Session, SegmentRevision
@@ -71,17 +72,18 @@ def lookup_transcript(db, session_id, user_id, stream_id, update, known_revision
     return (True,row[1],bool(row[2])) if row else (False,None,False)
 
 
-def persist_final_update(db, session_id, stream_id, update, revision, *, save, **options):
-    """Reuse save_final's transaction and Outbox, including idempotent verification."""
+def persist_final_update(db, session_id, stream_id, update, revision, *, save, **options) -> Literal['committed', 'already_saved'] | None:
+    """Distinguish a new durable revision from idempotent evidence; None means stale stream."""
     if not update.final or update.end_state!='confirmed':
         raise ProviderError('protocol_error','临时原文不能保存为正式记录。')
     saved=save(db,session_id,stream_id,update.sentence_id,revision,update.text,
                update.start_ms,update.end_ms,**options)
     if saved is None:
         row=db.get(Session,session_id)
-        if not row or row.active_stream_id!=stream_id:return False
+        if not row or row.active_stream_id!=stream_id:return None
         existing=db.query(SegmentRevision).filter_by(session_id=session_id,stream_id=stream_id,
             sentence_id=update.sentence_id,source_revision=revision).first()
         if not existing or (existing.text,existing.start_ms,existing.end_ms)!=(update.text,update.start_ms,update.end_ms):
             raise ValueError('source_revision_conflict')
-    return True
+        return 'already_saved'
+    return 'committed'

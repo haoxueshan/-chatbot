@@ -15,8 +15,9 @@ from anyio import CancelScope
 from app.api.auth import authenticate_cookie, COOKIE_NAME
 from app.config import settings
 from app.db import SessionLocal
-from app.providers.transport import blocking_call, PCM_BYTES_PER_MS
-from app.services.audio_diagnostics import captures, process_buffer_bytes, buffering_state, loop_health, recognition_progress
+from app.providers.transport import blocking_call, PCM_BYTES_PER_MS, CaptureTransportMetrics
+from app.services.audio_diagnostics import captures, process_buffer_bytes, buffering_state, loop_health, recognition_progress, AudioRateMonitor
+from app.services.audio_flow import AudioByteLedger
 from app.models import Session, RecognitionStream, Event, AudioAsset, User, ProcessingTask, SegmentRevision, uid
 from app.services.events import emit, save_final, enqueue, save_interrupted, latest_segments
 from app.services.timing import captured_duration_ms
@@ -25,6 +26,8 @@ from app.services.retired_tasks import RETIRED_EVENT_TYPE
 router=APIRouter()
 logger=logging.getLogger('classbridge.ws')
 connections={}
+_start_admission_lock=asyncio.Lock()
+_start_reservations=set()
 
 DEMO_SENTENCES=[
  ('오늘은 인공지능과 검색 증강 생성, RAG에 대해 배워 보겠습니다.', '今天我们学习人工智能与检索增强生成，也就是 RAG。'),
@@ -50,12 +53,13 @@ class LiveCapture:
         self.send_lock=asyncio.Lock()
         self.last_backlog_check=0;self.capture_ended=None;self.queued_bytes=0
         self.ready=False;self.request_id=None;self.captured_before=0
-        self.asr_metrics={};self.failure_reported=False
+        self.audio_rates=AudioRateMonitor()
+        self.asr_metrics=CaptureTransportMetrics(self.audio_rates.record);self.failure_reported=False
         self.asr_provider=None;self.asr_snapshot=None;self.effective_asr=None
         self.asr_language_mode='auto'
         self.asr_acoustic_profile='far'
         self.asr_enhancement={}
-        self.received_audio_ms=0;self.last_audio_at=None;self.level_window=deque(maxlen=50)
+        self.ledger=AudioByteLedger();self.last_audio_at=None;self.level_window=deque(maxlen=50)
         self.preview=None
         self.target_language=None
         self.audio_queue_peak=0
@@ -63,18 +67,38 @@ class LiveCapture:
         self.archive_queue=deque();self.archive_bytes=0
         self.preview_terms=None
         self.dispatch_started=asyncio.Event()
+        self.ready_transition=None
         self.database_lock=asyncio.Lock()
         self.queued_frames=0
         self.subtitle_send_wait_ms=0;self.pending_processing_tasks=0
         self.audio_runtime=settings.audio_runtime()
-        self.rejected_pcm_bytes=0;self.buffers_released=False;self.stop_announced=False
+        self.buffers_released=False;self.stop_announced=False
+        self.finalization_phase=None
         self.first_failure_code=None
         self.confirmed_missing_pcm_bytes=0
         self.archived_pcm_bytes=0
 
+    @property
+    def received_audio_ms(self):
+        # Historical name: duration of accepted PCM, excluding rejected payloads.
+        return self.ledger.accepted/PCM_BYTES_PER_MS
+
+    @received_audio_ms.setter
+    def received_audio_ms(self,value):
+        self.ledger.accepted=round(value*PCM_BYTES_PER_MS)
+
+    @property
+    def rejected_pcm_bytes(self):
+        return self.ledger.rejected
+
+    def sent_bytes(self):
+        if 'upstream_sent_pcm_bytes' in self.asr_metrics:
+            return self.asr_metrics['upstream_sent_pcm_bytes']
+        # Older adapters and injected test transports expose only the ms counter.
+        return round(self.asr_metrics.get('sent_audio_ms',0)*PCM_BYTES_PER_MS)
+
     def outstanding_bytes(self):
-        # Includes iterator read-ahead, batching and in-flight sends, not only queue nodes.
-        return max(0,round(self.received_audio_ms*PCM_BYTES_PER_MS)-round(self.asr_metrics.get('sent_audio_ms',0)*PCM_BYTES_PER_MS))
+        return self.ledger.outstanding(self.sent_bytes())
 
     def buffer_bytes(self):
         if self.buffers_released:return 0
@@ -211,15 +235,82 @@ class LiveCapture:
     async def start(self,request_id=None):
         if self.task and not self.task.done():
             await self.transient('processing.failed',request_id=request_id,code='already_recording',message='录音已经开始');return
+
+        # Reserve a process-wide start slot before entering the blocking
+        # preparation transaction.  ``self.task`` is created only after that
+        # transaction returns, so checking connections/tasks alone leaves a
+        # race where several captures can all pass the concurrency limit.
+        async with _start_admission_lock:
+            active=sum(1 for item in connections.values()
+                       if item.task and not item.task.done())
+            if id(self) in _start_reservations:
+                rejection={'code':'already_recording','message':'录音正在准备中'}
+            elif active+len(_start_reservations)>=2:
+                rejection={'code':'concurrency_limit','message':'同时采集的会话已达应用上限，请先停止另一会话'}
+            else:
+                _start_reservations.add(id(self))
+                rejection=None
+        if rejection is not None:
+            await self.transient('processing.failed',request_id=request_id,**rejection)
+            return
+
+        previous_stream_id=self.stream_id
+        try:
+            try:
+                rejection=await blocking_call(self._prepare_start,request_id)
+            except asyncio.CancelledError:
+                # blocking_call waits for its worker before propagating cancellation.
+                # Only this attempt's newly allocated stream can need compensation.
+                if self.stream_id and self.stream_id!=previous_stream_id:
+                    await blocking_call(self._cancel_prepared_start,self.stream_id,request_id)
+                raise
+            if rejection is None:
+                self.dispatch_started.clear()
+                self.ready_transition=None
+                self.task=asyncio.create_task(self.run())
+        finally:
+            # Reservations are event-loop owned. No suspension between installing
+            # the task (or finishing compensation) and releasing its reservation.
+            _start_reservations.discard(id(self))
+        if rejection is not None:
+            await self.transient('processing.failed',request_id=request_id,**rejection)
+            return
+        # Wait only for local dispatch, never for the paid upstream handshake.
+        await self.dispatch_started.wait()
+        # Immediate handshakes may have entered mark_ready before dispatch
+        # yields back here. Join only that local transaction, never a future
+        # provider callback (slow handshakes must remain cancellable).
+        transition=self.ready_transition
+        if transition is not None:await transition.wait()
+
+    def _cancel_prepared_start(self,stream_id,request_id):
+        """Undo a committed preparation that never dispatched a provider."""
+        with SessionLocal() as db:
+            # Conditional writes also protect against a different process taking
+            # ownership between cancellation and this worker obtaining a connection.
+            owned=db.query(Session).filter_by(id=self.session_id,user_id=self.user_id,
+                active_stream_id=stream_id,status='preparing').update(
+                {'active_stream_id':None,'status':'stopped'},synchronize_session=False)
+            if not owned:return
+            cancelled=db.query(RecognitionStream).filter_by(id=stream_id,session_id=self.session_id,
+                status='preparing').update({'status':'cancelled','ended_ms':RecognitionStream.offset_ms},
+                synchronize_session=False)
+            if not cancelled:return  # closing the uncommitted transaction rolls back both writes
+            emit(db,db.get(Session,self.session_id),'session.state',state='stopped',status='stopped',
+                 stream_id=stream_id,request_id=request_id,message='已取消准备，未开始采集')
+            db.commit()
+
+    def _prepare_start(self,request_id):
+        """Return a public rejection only after the transaction has closed."""
         with SessionLocal() as db:
             from app.services.asr_profiles import lock_owner,select
             from app.providers.asr.factory import create_asr_provider
             lock_owner(db,self.user_id)
             row=db.get(Session,self.session_id)
             if row.status in ('preparing','recording','processing'):
-                await self.transient('processing.failed',request_id=request_id,code='session_active',message='会话正在另一连接中录音');return
+                return {'code':'session_active','message':'会话正在另一连接中录音'}
             if db.query(ProcessingTask).filter(ProcessingTask.session_id==row.id,ProcessingTask.kind=='reprocess',ProcessingTask.status.in_(['pending','retry','running'])).first():
-                await self.transient('processing.failed',request_id=request_id,code='post_processing_active',message='会后音频整理尚未完成，请等待处理结束后继续录音');return
+                return {'code':'post_processing_active','message':'会后音频整理尚未完成，请等待处理结束后继续录音'}
             self.asr_provider=None;self.asr_snapshot=None;self.effective_asr=None
             if row.mode=='real':
                 from app.providers.errors import ProviderError
@@ -235,22 +326,22 @@ class LiveCapture:
                     row.asr_profile_id=profile.id;row.asr_snapshot=self.asr_snapshot
                 except (ProviderError,HTTPException) as exc:
                     details=exc.detail if isinstance(exc,HTTPException) else {'code':exc.code,'message':exc.message}
-                    await self.transient('processing.failed',request_id=request_id,**details);return
+                    return details
             self.captured_before=captured_duration_ms(db,row.id)
             if self.captured_before>=settings.capture_max_seconds*1000:
-                await self.transient('processing.failed',request_id=request_id,code='application_duration_limit',message='此会话已达到105分钟应用限制，请创建新会话');return
-            if sum(1 for item in connections.values() if item.task and not item.task.done())>=2:
-                await self.transient('processing.failed',request_id=request_id,code='concurrency_limit',message='同时采集的会话已达应用上限，请先停止另一会话');return
+                return {'code':'application_duration_limit','message':'此会话已达到105分钟应用限制，请创建新会话'}
             self.target_language=row.target_language
             self.stream_id=uid();self.mode=row.mode;self.offset=row.duration_ms;self.started=0;self.stopping=False
             self.ready=False;self.request_id=request_id
-            self.asr_metrics={};self.failure_reported=False
-            self.audio_runtime=settings.audio_runtime();self.rejected_pcm_bytes=0;self.buffers_released=False
+            self.audio_rates=AudioRateMonitor()
+            self.asr_metrics=CaptureTransportMetrics(self.audio_rates.record);self.failure_reported=False
+            self.audio_runtime=settings.audio_runtime();self.ledger=AudioByteLedger();self.buffers_released=False
             self.stop_announced=False;self.first_failure_code=None
+            self.finalization_phase=None
             self.confirmed_missing_pcm_bytes=0
             self.archived_pcm_bytes=0
             self.subtitle_send_wait_ms=0;self.pending_processing_tasks=0
-            self.received_audio_ms=0;self.last_audio_at=None;self.level_window.clear()
+            self.last_audio_at=None;self.level_window.clear()
             self.preview=None
             self.capture_ended=None;self.last_backlog_check=0
             self.queue=asyncio.Queue(maxsize=4096)
@@ -266,74 +357,109 @@ class LiveCapture:
             emit(db,row,'session.state',state='preparing',status='preparing',request_id=self.request_id,
                  message='正在准备识别服务，请稍候再说话')
             db.commit()
-        self.dispatch_started.clear()
-        self.task=asyncio.create_task(self.run())
-        # Wait only for local dispatch, never for the paid upstream handshake.
-        await self.dispatch_started.wait()
 
     async def mark_ready(self):
         if self.stopping:raise asyncio.CancelledError()
-        with SessionLocal() as db:
-            row=db.get(Session,self.session_id)
-            if not row or row.active_stream_id!=self.stream_id:raise asyncio.CancelledError()
-            if self.mode=='real':
-                first=db.query(RecognitionStream).filter(RecognitionStream.session_id==row.id,
-                    RecognitionStream.ended_ms>RecognitionStream.offset_ms).order_by(RecognitionStream.created_at).first()
-                if first:
-                    origin=first.created_at.replace(tzinfo=timezone.utc) if first.created_at.tzinfo is None else first.created_at
-                    self.offset=max(row.duration_ms,int((datetime.now(timezone.utc)-origin).total_seconds()*1000))
-                    if self.offset>row.duration_ms+500:
-                        emit(db,row,'capture.gap',stream_id=self.stream_id,start_ms=row.duration_ms,end_ms=self.offset,
-                             gap_kind='user_paused',incident_id=f'{self.stream_id}:pause',reason_code='between_captures',
-                             duration_ms=self.offset-row.duration_ms,status='gap',message='两次采集之间的暂停或断线时段没有音频')
-            self.started=time.monotonic();self.ready=True
-            stream=db.get(RecognitionStream,self.stream_id)
-            stream.status='active';stream.offset_ms=self.offset;stream.created_at=datetime.now(timezone.utc)
-            row.status='recording';row.duration_ms=self.offset
-            emit(db,row,'session.state',state='recording',status='recording',ready=True,request_id=self.request_id,
-                 audio_runtime=self.audio_runtime,
-                 offset_ms=self.offset,captured_ms=self.captured_before,asr_language_mode=self.asr_language_mode,asr_acoustic_profile=self.asr_acoustic_profile,asr_enhancement=self.asr_enhancement,
-                 **({'asr_provider':self.asr_snapshot['provider'],'asr_model':self.asr_snapshot['model_id'],
-                     'asr_effective_language_hints':list(self.asr_snapshot['language_hints'] or [])} if self.asr_snapshot else {}),
-                 message='模拟演示，不调用付费 API' if self.mode=='demo' else '识别服务已就绪，可以开始说话')
-            if row.retain_audio and self.mode=='real':
-                temp=Path(settings.data_dir)/'audio-temp';temp.mkdir(parents=True,exist_ok=True)
-                self.audio_path=temp/(self.stream_id+'.wav')
-                self.audio_file=wave.open(str(self.audio_path),'wb');self.audio_file.setnchannels(1);self.audio_file.setsampwidth(2);self.audio_file.setframerate(16000)
-                asset=AudioAsset(id=uid(),session_id=row.id,stream_id=self.stream_id,storage_key=f'audio/{row.id}/{self.stream_id}.wav',offset_ms=self.offset,expires_at=datetime.now(timezone.utc)+timedelta(days=settings.audio_retention_days))
-                db.add(asset);self.audio_id=asset.id;self.audio_bytes=0
-            db.commit()
+
+        def persist_ready():
+            with SessionLocal() as db:
+                row=db.get(Session,self.session_id)
+                if not row or row.active_stream_id!=self.stream_id:raise asyncio.CancelledError()
+                if self.mode=='real':
+                    first=db.query(RecognitionStream).filter(RecognitionStream.session_id==row.id,
+                        RecognitionStream.ended_ms>RecognitionStream.offset_ms).order_by(RecognitionStream.created_at).first()
+                    if first:
+                        origin=first.created_at.replace(tzinfo=timezone.utc) if first.created_at.tzinfo is None else first.created_at
+                        self.offset=max(row.duration_ms,int((datetime.now(timezone.utc)-origin).total_seconds()*1000))
+                        if self.offset>row.duration_ms+500:
+                            emit(db,row,'capture.gap',stream_id=self.stream_id,start_ms=row.duration_ms,end_ms=self.offset,
+                                 gap_kind='user_paused',incident_id=f'{self.stream_id}:pause',reason_code='between_captures',
+                                 duration_ms=self.offset-row.duration_ms,status='gap',message='两次采集之间的暂停或断线时段没有音频')
+                self.started=time.monotonic()
+                stream=db.get(RecognitionStream,self.stream_id)
+                stream.status='active';stream.offset_ms=self.offset;stream.created_at=datetime.now(timezone.utc)
+                row.status='recording';row.duration_ms=self.offset
+                emit(db,row,'session.state',state='recording',status='recording',ready=True,request_id=self.request_id,
+                     audio_runtime=self.audio_runtime,
+                     offset_ms=self.offset,captured_ms=self.captured_before,asr_language_mode=self.asr_language_mode,asr_acoustic_profile=self.asr_acoustic_profile,asr_enhancement=self.asr_enhancement,
+                     **({'asr_provider':self.asr_snapshot['provider'],'asr_model':self.asr_snapshot['model_id'],
+                         'asr_effective_language_hints':list(self.asr_snapshot['language_hints'] or [])} if self.asr_snapshot else {}),
+                     message='模拟演示，不调用付费 API' if self.mode=='demo' else '识别服务已就绪，可以开始说话')
+                if row.retain_audio and self.mode=='real':
+                    temp=Path(settings.data_dir)/'audio-temp';temp.mkdir(parents=True,exist_ok=True)
+                    self.audio_path=temp/(self.stream_id+'.wav')
+                    self.audio_file=wave.open(str(self.audio_path),'wb');self.audio_file.setnchannels(1);self.audio_file.setsampwidth(2);self.audio_file.setframerate(16000)
+                    asset=AudioAsset(id=uid(),session_id=row.id,stream_id=self.stream_id,storage_key=f'audio/{row.id}/{self.stream_id}.wav',offset_ms=self.offset,expires_at=datetime.now(timezone.utc)+timedelta(days=settings.audio_retention_days))
+                    db.add(asset);self.audio_id=asset.id;self.audio_bytes=0
+                db.commit()
+
+        transition=self.ready_transition=asyncio.Event()
+        try:
+            await blocking_call(persist_ready)
+            if self.stopping:raise asyncio.CancelledError()
+            self.ready=True
+        finally:
+            transition.set()
 
     async def audio(self,data):
+        self.audio_rates.record(received=len(data))
         if not self.task or self.task.done() or self.stopping or self.mode!='real':
-            self.rejected_pcm_bytes+=len(data)
+            self.ledger.reject(len(data))
             return
         if not self.ready:
+            self.ledger.reject(len(data))
             await self.fail('capture_not_ready','识别服务尚未就绪，请刷新页面后重新开始，等待准备完成再说话')
             await self.stop();return
         if not data or len(data)>32000 or len(data)%2:
+            self.ledger.reject(len(data))
             await self.fail('audio_format','音频必须为 16 kHz 单声道 PCM16LE，单帧不超过一秒');await self.stop();return
         captures.add(self)
-        projected=self.buffer_bytes()+(2*len(data)+128)*(2 if self.audio_file else 1)
-        capacity=(self.queue.full() or self.outstanding_bytes()+len(data)>self.audio_runtime['server_queue_max_ms']*PCM_BYTES_PER_MS)
-        memory=(projected>settings.audio_max_total_buffer_bytes or process_buffer_bytes()-self.buffer_bytes()+projected>settings.audio_process_max_buffer_bytes)
-        if capacity or memory:
-            self.rejected_pcm_bytes+=len(data);self.signal_stop()  # BEFORE any slow persistence.
-            self.confirmed_missing_pcm_bytes+=len(data)
-            await self.fail('audio_memory_limit' if memory else 'audio_backlog','音频缓冲达到容量上限，已停止接收新音频；正在处理已接收音频。')
-            await self.gap('音频缓冲达到上限，当前帧未被接收',len(data)/PCM_BYTES_PER_MS,kind='audio_missing',reason_code='admission_rejected')
+        frame_bytes=len(data)
+        growth=(2*frame_bytes+128)*(2 if self.audio_file else 1)
+        projected=self.buffer_bytes()+growth
+        process_projected=process_buffer_bytes()+growth
+        outstanding=self.outstanding_bytes()
+        server_max=self.audio_runtime['server_queue_max_ms']
+        archive_max=self.audio_runtime['archive_queue_max_ms']
+        # Keep the existing public error precedence: memory, recognition, archive.
+        reasons=[]
+        if projected>settings.audio_max_total_buffer_bytes:reasons.append('session_memory_limit')
+        if process_projected>settings.audio_process_max_buffer_bytes:reasons.append('process_memory_limit')
+        if outstanding+frame_bytes>server_max*PCM_BYTES_PER_MS:reasons.append('audio_duration_limit')
+        if self.queue.full():reasons.append('audio_queue_node_limit')
+        if self.audio_file:
+            if self.archive_bytes+frame_bytes>archive_max*PCM_BYTES_PER_MS:reasons.append('archive_duration_limit')
+            if len(self.archive_queue)>=4096:reasons.append('archive_queue_node_limit')
+        if reasons:
+            primary=reasons[0]
+            archive=primary.startswith('archive_')
+            code='audio_storage_backlog' if archive else 'audio_memory_limit' if primary.endswith('memory_limit') else 'audio_backlog'
+            self.ledger.reject(frame_bytes)
+            self.confirmed_missing_pcm_bytes+=frame_bytes
+            snapshot={
+                **self.diagnostics(), 'first_failure_code':code,
+                'limit_reason':primary, 'limit_reasons':reasons, 'frame_bytes':frame_bytes,
+                'outstanding_audio_ms':outstanding/PCM_BYTES_PER_MS, 'server_queue_max_ms':server_max,
+                'queue_node_limit':self.queue.maxsize, 'archive_queue_nodes':len(self.archive_queue),
+                'archive_queue_node_limit':4096, 'archive_queue_max_ms':archive_max,
+                'session_projected_buffer_bytes':projected, 'process_projected_buffer_bytes':process_projected,
+                'session_buffer_limit_bytes':settings.audio_max_total_buffer_bytes,
+                'process_buffer_limit_bytes':settings.audio_process_max_buffer_bytes,
+                'asr_model':(self.asr_snapshot or {}).get('model_id'),
+            }
+            self.signal_stop()  # No await between the admission decision and closing ingress.
+            message='保留音频写入达到容量上限，已停止采集。' if archive else '音频缓冲达到容量上限，已停止接收新音频；正在处理已接收音频。'
+            await self.fail(code,message,snapshot)
+            await self.gap('音频保存队列已满，当前帧未接收' if archive else '音频缓冲达到上限，当前帧未被接收',
+                           frame_bytes/PCM_BYTES_PER_MS,kind='audio_missing',
+                           reason_code='archive_admission_rejected' if archive else 'admission_rejected')
             await self.stop();return
         if self.audio_file:
-            if len(self.archive_queue)>=4096 or self.archive_bytes+len(data)>self.audio_runtime['archive_queue_max_ms']*PCM_BYTES_PER_MS:
-                self.rejected_pcm_bytes+=len(data);self.signal_stop()
-                self.confirmed_missing_pcm_bytes+=len(data)
-                await self.fail('audio_storage_backlog','保留音频写入达到容量上限，已停止采集。')
-                await self.gap('音频保存队列已满，当前帧未接收',len(data)/PCM_BYTES_PER_MS,kind='audio_missing',reason_code='archive_admission_rejected')
-                await self.stop();return
             self.archive_queue.append(data);self.archive_bytes+=len(data)
         self.queue.put_nowait(data);self.queued_bytes+=len(data);self.queued_frames+=1
         self.audio_queue_peak=max(self.audio_queue_peak,self.queued_bytes)
-        self.received_audio_ms+=len(data)/PCM_BYTES_PER_MS;self.last_audio_at=time.monotonic()
+        self.ledger.accept(frame_bytes,self.sent_bytes());self.last_audio_at=time.monotonic()
+        self.audio_rates.record(accepted=frame_bytes)
         samples=array.array('h',data)
         if sys.byteorder!='little':samples.byteswap()
         if samples:self.level_window.append((self.last_audio_at,sum(x*x for x in samples),len(samples)))
@@ -346,12 +472,12 @@ class LiveCapture:
         level=[(energy,count) for at,energy,count in self.level_window if stamp-at<=1]
         rms=math.sqrt(sum(e for e,_ in level)/sum(n for _,n in level)) if level else 0
         return {'queue_frames':self.queued_frames,'queued_audio_ms':self.queued_bytes/PCM_BYTES_PER_MS,
-                'server_received_pcm_bytes':round(self.received_audio_ms*PCM_BYTES_PER_MS),
-                'server_queued_pcm_bytes':self.queued_bytes,
-                'batch_pending_pcm_bytes':self.asr_metrics.get('batch_pending_pcm_bytes',0),
-                'upstream_inflight_pcm_bytes':self.asr_metrics.get('upstream_inflight_pcm_bytes',0),
-                'upstream_sent_pcm_bytes':round(self.asr_metrics.get('sent_audio_ms',0)*PCM_BYTES_PER_MS),
-                'archive_pending_pcm_bytes':self.archive_bytes,'archive_written_pcm_bytes':self.audio_bytes,'archived_pcm_bytes':self.archived_pcm_bytes,
+                **self.ledger.snapshot(self.asr_metrics,sent=self.sent_bytes(),queued=self.queued_bytes,
+                    archive_pending=self.archive_bytes,archived=self.archived_pcm_bytes),
+                'server_queued_pcm_bytes':self.queued_bytes,'archive_written_pcm_bytes':self.audio_bytes,
+                **self.audio_rates.snapshot(outstanding_bytes=self.outstanding_bytes(),
+                    capacity_bytes=self.audio_runtime['server_queue_max_ms']*PCM_BYTES_PER_MS),
+                'peak_outstanding_audio_ms':self.ledger.peak_outstanding/PCM_BYTES_PER_MS,
                 'recovery_buffer_pcm_bytes':0,'recovery_attempts':0,'rejected_pcm_bytes':self.rejected_pcm_bytes,
                 'uncertain_delivery_pcm_bytes':self.asr_metrics.get('uncertain_delivery_pcm_bytes',0),
                 'unsent_pcm_bytes':self.asr_metrics.get('unsent_pcm_bytes',0),
@@ -451,6 +577,12 @@ class LiveCapture:
         drain_timeout=max(settings.model_timeout_seconds,settings.asr_finish_timeout_seconds or settings.model_timeout_seconds)+5
         try:await asyncio.wait_for(asyncio.shield(self.task),timeout=drain_timeout)
         except asyncio.TimeoutError:
+            if self.finalization_phase is not None:
+                # The caller's deadline does not revoke the finalizer's ownership.
+                # run() still publishes the terminal state after the actual commit.
+                logger.warning('capture_stop_wait_elapsed session_id=%s stream_id=%s phase=%s',
+                               self.session_id,self.stream_id,self.finalization_phase)
+                return
             await self.fail('upstream_drain_timeout','上游收尾超时，末尾音频可能未识别。')
             self.task.cancel()
             await self.gap('上游收尾超时，末尾音频可能未恢复',None)
@@ -670,12 +802,14 @@ class LiveCapture:
                         return persist_final_update(db,self.session_id,self.stream_id,update,revision,save=save_final,
                             latency={'source_first_ms':max(0,int((self.first_seen[sid]-self.started)*1000)-int(event.get('start_ms') or 0)),
                                      'source_final_ms':max(0,int((stamp-self.started)*1000)-int(event.get('end_ms') or 0)),**preview_latency},preview_candidate=candidate,preview_handoff=lease)
-                if not await self.write_database(persist_final):return
+                persistence = await self.write_database(persist_final)
+                if persistence is None:return
             except Exception as exc:
                 raise ProviderError('source_storage_failed','正式原文保存失败，未标记定稿成功；请检查数据库。',diagnostics={'exception_type':type(exc).__name__}) from exc
             # Only committed or verified idempotent final results own these markers.
             self.hypotheses.commit_final(update,revision)
-            self.asr_metrics['asr_final_committed']=self.asr_metrics.get('asr_final_committed',0)+1
+            if persistence == 'committed':
+                self.asr_metrics['asr_final_committed']=self.asr_metrics.get('asr_final_committed',0)+1
             if lease and len(self.final_translations)<settings.preview_max_sentences:
                 key=(sid,revision)
                 task=asyncio.create_task(self.finish_final_translation(sid,revision,text,preview_entry,lease))
@@ -788,6 +922,7 @@ class LiveCapture:
                  'retryable':bool(isinstance(exc,ProviderError) and exc.retryable)})
             if self.ready and not self.stopping:await self.gap('识别任务异常结束，部分音频的识别结果尚未确认',None,kind='asr_interrupted')
         finally:
+            self.finalization_phase='CLEANUP'
             self.dispatch_started.set()
             self.signal_stop()
             children=[t for t in (processing,maintenance,archive,self.delivery) if t]
@@ -800,6 +935,7 @@ class LiveCapture:
             if preview_timer:
                 preview_timer.cancel()
                 await asyncio.gather(preview_timer,return_exceptions=True)
+            self.finalization_phase='TRANSLATION_HANDOFF'
             await self.drain_final_translations()
             if self.preview:await self.preview.close()
             for t in self.translation_tasks.values():t.cancel()
@@ -807,29 +943,49 @@ class LiveCapture:
             self.translation_tasks.clear()
             self.legacy_inputs.clear()
             if self.audio_file:
+                self.finalization_phase='ARCHIVE_COMMIT'
                 saved_audio=False
                 try:
                     if archive and archive.done() and not archive.cancelled() and archive.exception():raise archive.exception()
                     await self.flush_archive()
                     await blocking_call(self.audio_file.close);self.audio_file=None
-                    with SessionLocal() as db:
-                        asset=db.get(AudioAsset,self.audio_id)
-                        key=asset.storage_key if asset else None
-                    if key and self.audio_bytes:
+                    audio_id=self.audio_id
+                    pcm_bytes=self.audio_bytes
+                    def read_storage_key():
+                        with SessionLocal() as db:
+                            asset=db.get(AudioAsset,audio_id)
+                            return asset.storage_key if asset else None
+                    key=await blocking_call(read_storage_key)
+                    if not key:
+                        raise RuntimeError('Missing archive storage key')
+                    if self.audio_bytes:
                         from app.services.storage import get_storage
                         def store_audio():get_storage().put_file(key,self.audio_path)
                         await blocking_call(store_audio)
-                        self.archived_pcm_bytes=self.audio_bytes
-                    with SessionLocal() as db:
-                        asset=db.get(AudioAsset,self.audio_id)
-                        if asset:
-                            asset.status='ready' if self.audio_bytes else 'empty';asset.duration_ms=self.audio_bytes//32
+                    def commit_archive():
+                        with SessionLocal() as db:
+                            asset=db.get(AudioAsset,audio_id)
+                            if not asset or asset.storage_key!=key:
+                                raise RuntimeError('Archive asset missing or changed before commit')
+                            asset.status='ready' if pcm_bytes else 'empty'
+                            asset.duration_ms=pcm_bytes//32
                             db.commit()
+                    await self.write_database(commit_archive)
+                    # A stored WAV is not a published recording until its asset commits.
+                    self.archived_pcm_bytes=self.audio_bytes
                     saved_audio=True
                 except Exception as exc:
-                    with SessionLocal() as db:
-                        asset=db.get(AudioAsset,self.audio_id)
-                        if asset:asset.status='failed';db.commit()
+                    def mark_archive_failed():
+                        with SessionLocal() as db:
+                            asset=db.get(AudioAsset,self.audio_id)
+                            if asset:
+                                asset.status='failed'
+                                db.commit()
+                    try:
+                        await self.write_database(mark_archive_failed)
+                    except Exception as status_exc:
+                        logger.error('archive_failure_status_not_saved session_id=%s stream_id=%s exception_type=%s',
+                            self.session_id,self.stream_id,type(status_exc).__name__)
                     await self.fail('audio_storage_failed','音频文件保存失败，已保存的文字仍保留；请检查服务器存储空间。',{'exception_type':type(exc).__name__})
                     await self.gap('音频文件发布失败；私有临时文件保留，未计入已持久化音频',None,kind='storage_failed',reason_code='audio_storage_failed')
                 finally:
@@ -840,7 +996,9 @@ class LiveCapture:
                             await self.fail('audio_storage_failed','音频文件关闭失败，保留音频可能不完整。')
                     self.audio_file=None
                     if saved_audio:
-                        with contextlib.suppress(OSError):self.audio_path.unlink(missing_ok=True)
+                        with contextlib.suppress(OSError):
+                            await blocking_call(lambda:self.audio_path.unlink(missing_ok=True))
+            self.finalization_phase='CLEANUP'
             try:
                 # Account BEFORE releasing queues. send() completion is not an
                 # ASR acknowledgement; an interrupted send remains uncertain.
@@ -919,14 +1077,19 @@ async def websocket_session(ws:WebSocket,session_id:str,after_seq:int=0):
     if origin not in settings.origins:
         logger.warning('websocket_rejected code=origin_forbidden origin=%r',origin[:256])
         await ws.close(code=4403,reason='Origin forbidden');return
-    with SessionLocal() as db:
-        user=authenticate_cookie(db,ws.cookies.get(COOKIE_NAME))
-        row=db.get(Session,session_id)
-        if not user or not row or row.user_id!=user.id:
-            code='authentication_required' if not user else 'session_not_accessible'
-            logger.warning('websocket_rejected code=%s origin=%r',code,origin[:256])
-            await ws.close(code=4401 if not user else 4404,reason=code);return
-        user_id=user.id;mode=row.mode
+    cookie=ws.cookies.get(COOKIE_NAME)
+    def authorize():
+        with SessionLocal() as db:
+            user=authenticate_cookie(db,cookie)
+            if not user:return None,None
+            row=db.get(Session,session_id)
+            return user.id,row.mode if row and row.user_id==user.id else None
+
+    user_id,mode=await blocking_call(authorize)
+    if mode is None:
+        code='authentication_required' if user_id is None else 'session_not_accessible'
+        logger.warning('websocket_rejected code=%s origin=%r',code,origin[:256])
+        await ws.close(code=4401 if user_id is None else 4404,reason=code);return
     await ws.accept()
     if session_id in connections:
         old=connections[session_id]
@@ -947,10 +1110,19 @@ async def websocket_session(ws:WebSocket,session_id:str,after_seq:int=0):
                 seq=number
             await asyncio.sleep(.12)
 
-    sender=asyncio.create_task(publisher())
-    try:
+    def read_status():
+        from app.services.translation_languages import target_code
         with SessionLocal() as db:
-            status=db.get(Session,session_id).status
+            row=db.get(Session,session_id)
+            if not row or row.user_id!=user_id:return None,None
+            return row.status,target_code(row.target_language)
+
+    sender=None
+    try:
+        status,capture.target_language=await blocking_call(read_status)
+        if status is None:
+            await ws.close(code=4404,reason='session_not_accessible');return
+        sender=asyncio.create_task(publisher())
         await capture.transient('session.state',state=status,status=status,recovered=True,message='记录已恢复；麦克风需手动开启')
         while True:
             receiving=asyncio.create_task(ws.receive())
@@ -985,8 +1157,9 @@ async def websocket_session(ws:WebSocket,session_id:str,after_seq:int=0):
     finally:
         with CancelScope(shield=True):
             try:
-                sender.cancel()
-                await asyncio.gather(sender,return_exceptions=True)
+                if sender is not None:
+                    sender.cancel()
+                    await asyncio.gather(sender,return_exceptions=True)
                 if capture.task and not capture.task.done():
                     try:await capture.gap('连接断开，未发送的音频无法恢复',None)
                     finally:await capture.stop()

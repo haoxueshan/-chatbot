@@ -1,5 +1,6 @@
 """Bounded numeric diagnostics and process-local PCM admission accounting."""
 import asyncio
+import math
 import time
 import weakref
 from collections import deque
@@ -34,6 +35,76 @@ def process_buffer_bytes():
 
 def buffering_state(milliseconds, warning, high, maximum):
     return 'OVERFLOW' if milliseconds>=maximum else 'DEGRADED' if milliseconds>=high else 'BUFFERING' if milliseconds>=warning else 'NORMAL'
+
+
+class AudioRateMonitor:
+    """Count PCM payload bytes in 100 ms buckets, never retain frames.
+
+    Rates use complete buckets only (up to 100 ms observation lag). A window
+    predating this capture has no rate. Empty buckets inside a window represent
+    zero traffic, including long pauses. No per-frame timers or background task.
+    """
+
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.started = clock()
+        self.buckets = deque(maxlen=101)
+        self.waits = deque(maxlen=512)
+
+    def record(self, *, received=0, accepted=0, sent=0, wait_ms=None):
+        stamp = self.clock()
+        tick = math.floor(stamp * 10)
+        if not self.buckets or self.buckets[-1][0] != tick:
+            self.buckets.append([tick, 0, 0, 0])
+        bucket = self.buckets[-1]
+        bucket[1] += received
+        bucket[2] += accepted
+        bucket[3] += sent
+        if wait_ms is not None:
+            self.waits.append((stamp, wait_ms))
+
+    def snapshot(self, *, outstanding_bytes, capacity_bytes):
+        stamp = self.clock()
+        end = math.floor(stamp * 10)
+        first_full_tick = math.ceil(self.started * 10)
+
+        def rate(seconds, index):
+            start = end - seconds * 10
+            if start < first_full_tick:
+                return None
+            return sum(b[index] for b in self.buckets if start <= b[0] < end) / seconds
+
+        receive5 = rate(5, 1)
+        accept5 = rate(5, 2)
+        send5 = rate(5, 3)
+        growth = None if accept5 is None else (accept5 - send5) / 32
+        eta = None
+        if growth is not None and growth > 0 and outstanding_bytes < capacity_bytes:
+            # Require net growth in each of five successive one-second periods;
+            # a single burst or delayed batch cannot establish a persistent trend.
+            deltas = [0] * 5
+            for tick, _, accepted, sent in self.buckets:
+                age = end - 1 - tick
+                if 0 <= age < 50:
+                    deltas[age // 10] += accepted - sent
+            if min(deltas) > 0:
+                eta = round((capacity_bytes - outstanding_bytes) / (growth * 32) * 1000)
+        waits = sorted(value for at, value in self.waits if at > stamp - 10)
+
+        def percentile(q):
+            return round(waits[math.ceil(q * len(waits)) - 1], 2) if waits else None
+
+        return {
+            'receive_bytes_per_second_1s': rate(1, 1),
+            'receive_bytes_per_second_5s': receive5,
+            'send_bytes_per_second_5s': send5,
+            'send_bytes_per_second_10s': rate(10, 3),
+            'backlog_growth_ms_per_second': growth,
+            'outstanding_audio_ms': outstanding_bytes / 32,
+            'send_wait_p50_ms': percentile(.5),
+            'send_wait_p95_ms': percentile(.95),
+            'estimated_time_to_overflow_ms': eta,
+        }
 
 
 class LoopHealth:

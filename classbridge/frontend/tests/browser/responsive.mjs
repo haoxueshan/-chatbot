@@ -201,8 +201,12 @@ if (phase === 'after') {
     },lesson.id);
     await page.locator('.capture-health').waitFor();
     await page.locator('.capture-health > summary').click();
-    assert.match(await page.locator('.capture-health').innerText(),/3000 毫秒/);
-    assert.equal(await page.getByText('Mock 音频延迟；Mock 识别结果未确认',{exact:false}).count(),1);
+    const healthText = await page.locator('.capture-health').innerText();
+    assert.match(healthText, /当前发送等待\s*3000\s*(?:ms\b|毫秒)/);
+    assert.match(healthText, /待转发\s*3500\s*(?:ms\b|毫秒)/);
+    const markers = page.locator('.gap-marker');
+    await markers.filter({hasText:'识别结果待确认'}).first().waitFor({state:'visible'});
+    assert.equal(await markers.count(),1,'同一 incident 的两个事件只显示一个时间轴标记');
     await checkLayout('audio diagnostics','.capture-health');
     await page.screenshot({path:resolve(output,'mobile-audio-diagnostics.png')});
     assert.equal(await page.getByRole('button',{name:'停止模拟',exact:true}).isVisible(),true);
@@ -230,6 +234,50 @@ if (phase === 'after') {
   await page.waitForFunction(()=>{const el=document.querySelector('.subtitle-list');return el.scrollHeight-el.scrollTop-el.clientHeight<2;});
   await checkLayout('long subtitles','.subtitle-list');
   assert.equal(await page.locator('.subtitle-segment').count(),31,'all historical rows remain');
+  if (process.env.AUDIT_LONG_TRANSCRIPT === '1') {
+    const original = lesson.segments;
+    const samples = [];
+    try {
+      for (const count of [500, 1000, 3000, 5000]) {
+        lesson.segments = Array.from({length:count}, (_, i) => ({
+          ...original[i % original.length], id:`perf-${i}`, sentence_id:`perf-${i}`,
+          start_ms:i*1000, end_ms:i*1000+900
+        }));
+        await page.reload();
+        await page.locator(`#sentence-perf-${count-1}`).waitFor({state:'attached'});
+        const sample = await page.evaluate(async ({count, id}) => {
+          const list = document.querySelector('.subtitle-list');
+          const times = [];
+          for (let rev=1; rev<=20; rev++) {
+            const text = `오늘은 Transformer architecture를 설명합니다. revision ${rev}.`;
+            const start = performance.now();
+            window.auditSockets.at(-1).event({
+              type:'transcript.partial', session_id:id, stream_id:'fixture-stream',
+              event_id:`perf-${count}-partial-${rev}`, event_seq:rev,
+              sentence_id:'perf-tail', source_revision:rev, text,
+              start_ms:count*1000, end_ms:count*1000+rev*50, mode:'demo'
+            });
+            const tail = () => document.getElementById('sentence-perf-tail');
+            // Sample at RAF, not Playwright polling intervals. This is not a React commit timer.
+            while (!tail()?.textContent.includes(text)) {
+              if (performance.now()-start > 5000) throw Error(`Missing partial revision ${rev}`);
+              await new Promise(requestAnimationFrame);
+            }
+            await new Promise(requestAnimationFrame);
+            times.push(performance.now()-start);
+          }
+          return {rows:count, list_dom_elements:list.querySelectorAll('*').length,
+                  partial_event_to_render_frame_ms:times,
+                  js_heap_bytes:performance.memory?.usedJSHeapSize ?? null};
+        }, {count,id:lesson.id});
+        assert.equal(await page.locator('.subtitle-segment').count(),count+1);
+        samples.push(sample);
+      }
+      await writeFile(resolve(output,'long-transcript.json'),JSON.stringify(samples,null,2));
+    } finally {
+      lesson.segments = original;
+    }
+  }
   // Restore a selected RTL target from a mock history snapshot without touching preference logic.
   const oldTarget=lesson.target_language;
   lesson.target_language='ar';

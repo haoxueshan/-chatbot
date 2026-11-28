@@ -148,7 +148,8 @@ async def test_slow_document_parse_does_not_block_audio_event_loop(factory, monk
 
 
 @pytest.mark.asyncio
-async def test_audio_save_failure_still_finishes_session_and_preserves_text(factory, monkeypatch):
+@pytest.mark.parametrize('failure_stage', ['file_write', 'asset_commit'])
+async def test_audio_save_failure_still_finishes_session_and_preserves_text(factory, monkeypatch, failure_stage):
     from app.services.storage import LocalStorage
     monkeypatch.setattr(settings,'dashscope_api_key','mock-only')
     monkeypatch.setattr(settings,'dashscope_workspace_id','mock-workspace')
@@ -157,8 +158,31 @@ async def test_audio_save_failure_still_finishes_session_and_preserves_text(fact
         async for _ in audio:pass
         yield {'sentence_id':'1','text':'보존되는 자막','start_ms':0,'end_ms':20,'final':True}
     monkeypatch.setattr(AliyunProvider,'stream_asr',provider)
-    def broken(*args):raise OSError('storage full')
-    monkeypatch.setattr(LocalStorage,'put_file',broken)
+    uploaded = []
+    original_put = LocalStorage.put_file
+
+    def put_file(storage, key, path):
+        if failure_stage == 'file_write':
+            raise OSError('storage full')
+        original_put(storage, key, path)
+        uploaded.append(key)
+
+    monkeypatch.setattr(LocalStorage, 'put_file', put_file)
+    if failure_stage == 'asset_commit':
+        from sqlalchemy import event
+        import app.ws.live as live
+
+        def session_with_commit_fault():
+            db = factory()
+
+            @event.listens_for(db, 'before_commit')
+            def reject_ready(session):
+                if any(isinstance(asset, AudioAsset) and asset.status == 'ready' for asset in session.dirty):
+                    raise RuntimeError('injected archive metadata commit failure')
+
+            return db
+
+        monkeypatch.setattr(live, 'SessionLocal', session_with_commit_fault)
     with factory() as db:
         row=seed(db,mode='real');row.retain_audio=True;db.commit()
     capture=LiveCapture(AsyncMock(),'lesson','alice')
@@ -170,6 +194,8 @@ async def test_audio_save_failure_still_finishes_session_and_preserves_text(fact
         assert db.query(AudioAsset).one().status=='failed'
         assert db.query(Event).filter_by(type='processing.failed').one().payload['code']=='audio_storage_failed'
         assert capture.audio_path.exists()  # Retained privately until deletion/expiry for recovery.
+        assert len(uploaded) == int(failure_stage == 'asset_commit')
+        assert capture.audio_bytes == 640
         assert capture.archived_pcm_bytes==0
 
 

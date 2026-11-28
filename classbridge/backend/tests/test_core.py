@@ -60,6 +60,50 @@ def seed(db,mode='demo',owner='alice',session_id='lesson',stream_id='stream'):
     db.add(row);db.flush();db.add(RecognitionStream(id=stream_id,session_id=session_id,mode=mode));db.commit();return row
 
 
+@pytest.mark.asyncio
+async def test_cancel_after_prepare_commit_releases_session(factory, monkeypatch):
+    import threading
+
+    with factory() as db:
+        db.add(Session(id='cancel-start', user_id='alice', title='取消准备', mode='demo'))
+        db.commit()
+
+    capture = live_module.LiveCapture(None, session_id='cancel-start', user_id='alice')
+    prepare = capture._prepare_start
+    committed = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def pause_after_commit(request_id):
+        assert prepare(request_id) is None
+        loop.call_soon_threadsafe(committed.set)
+        assert release.wait(5)
+
+    monkeypatch.setattr(capture, '_prepare_start', pause_after_commit)
+    start = asyncio.create_task(capture.start('cancel-before-dispatch'))
+    try:
+        await asyncio.wait_for(committed.wait(), 2)
+        start.cancel()
+    finally:
+        release.set()
+        await asyncio.gather(start, return_exceptions=True)
+
+    assert start.cancelled()
+    assert capture.task is None
+    assert id(capture) not in live_module._start_reservations
+    with factory() as db:
+        row = db.get(Session, 'cancel-start')
+        assert row.active_stream_id is None
+        assert row.status == 'stopped'
+        from app.models import RecognitionStream
+        cancelled_stream = db.get(RecognitionStream, capture.stream_id)
+        assert cancelled_stream is not None
+        assert cancelled_stream.status == 'cancelled'
+        assert cancelled_stream.ended_ms == cancelled_stream.offset_ms
+        assert db.get(RecognitionStream, capture.stream_id).status not in ('preparing', 'active')
+        assert db.query(AudioAsset).count() == db.query(ProcessingTask).count() == 0
+
+
 @pytest.mark.parametrize('origin', ['http://localhost', 'http://127.0.0.1'])
 def test_port80_login_and_websocket_origin(client, factory, origin):
     response=client.post('/api/auth/login',json={'username':'alice','password':PASSWORD},headers={'Origin':origin})
@@ -274,7 +318,8 @@ async def test_final_translation_streams_before_completion_and_tracks_latency(fa
 
 
 @pytest.mark.asyncio
-async def test_saved_audio_is_valid_pcm_wave(factory,monkeypatch):
+@pytest.mark.parametrize('publish_fails',[False,True],ids=['published','upload-failed'])
+async def test_saved_audio_is_valid_pcm_wave(factory,monkeypatch,publish_fails):
     import io,wave
     from app.providers.aliyun import AliyunProvider
     from app.services.storage import get_storage
@@ -299,11 +344,26 @@ async def test_saved_audio_is_valid_pcm_wave(factory,monkeypatch):
         row=seed(db,mode='real');row.retain_audio=True;db.commit()
     capture=live_module.LiveCapture(Socket(),'lesson','alice')
     await capture.start()
-    for _ in range(5):await capture.audio(bytes(640))
+    frames=[bytes([i,0])*320 for i in range(5)]
+    if publish_fails:
+        def failed_upload(self,key,path):
+            raise OSError('simulated storage failure')
+        monkeypatch.setattr(type(get_storage()),'put_file',failed_upload)
+    for frame in frames:await capture.audio(frame)
     await capture.stop()
     with factory() as db:
         audio=db.query(AudioAsset).one()
+        if publish_fails:
+            assert audio.status=='failed'
+            assert capture.archived_pcm_bytes==0
+            assert capture.first_failure_code=='audio_storage_failed'
+            assert db.query(Event).filter_by(type='transcript.final').count()==1
+            with wave.open(str(capture.audio_path),'rb') as wav:
+                assert wav.readframes(1601)==b''.join(frames)
+            return
         assert audio.status=='ready' and audio.duration_ms==100
+        assert capture.archived_pcm_bytes==sum(map(len,frames))
+        assert not capture.audio_path.exists()
         ready_event=next(e for e in db.query(Event).filter_by(type='session.state') if e.payload.get('ready'))
         assert ready_event.payload['asr_language_mode']=='ko_en'
         assert ready_event.payload['asr_acoustic_profile']=='near'
@@ -311,6 +371,7 @@ async def test_saved_audio_is_valid_pcm_wave(factory,monkeypatch):
         assert '인지심리학' not in str(ready_event.payload)  # Events expose counts, not private context.
         with wave.open(io.BytesIO(get_storage().read(audio.storage_key)),'rb') as wav:
             assert (wav.getnchannels(),wav.getsampwidth(),wav.getframerate(),wav.getnframes())==(1,2,16000,1600)
+            assert wav.readframes(1601)==b''.join(frames)
 
 
 @pytest.mark.asyncio
@@ -349,6 +410,83 @@ async def test_slow_asr_preparation_has_no_audio_queue_or_capture_time(factory,m
     with factory() as db:
         assert db.get(Session,'lesson').duration_ms<1000
         assert db.query(AudioAsset).one().duration_ms==20
+
+
+@pytest.mark.asyncio
+async def test_stop_deadline_during_archive_publish_preserves_asset(factory,monkeypatch):
+    import threading
+    from app.providers.aliyun import AliyunProvider
+    from app.services.storage import get_storage
+
+    monkeypatch.setattr(settings,'dashscope_api_key','mock-only')
+    monkeypatch.setattr(settings,'dashscope_workspace_id','mock-workspace')
+    ready=asyncio.Event()
+    async def provider(self,audio,**kwargs):
+        await kwargs['on_ready']()
+        ready.set()
+        async for frame in audio:
+            kwargs['metrics']['sent_audio_ms']=len(frame)//32
+        if False:yield {}
+    monkeypatch.setattr(AliyunProvider,'stream_asr',provider)
+    with factory() as db:
+        row=seed(db,mode='real')
+        row.retain_audio=True
+        db.commit()
+
+    entered=asyncio.Event()
+    release=threading.Event()
+    loop=asyncio.get_running_loop()
+    storage_type=type(get_storage())
+    publish=storage_type.put_file
+    def held_publish(self,key,path):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5), 'test did not release archive writer'
+        return publish(self,key,path)
+    monkeypatch.setattr(storage_type,'put_file',held_publish)
+    capture=live_module.LiveCapture(AsyncMock(),'lesson','alice')
+    await capture.start('slow-archive')
+    await asyncio.wait_for(ready.wait(),2)
+    await capture.audio(bytes(640))
+
+    # Expire only the stop caller's shield, at a known point after ASR ended.
+    wait_for=asyncio.wait_for
+    expired=asyncio.Event()
+    deadline=max(settings.model_timeout_seconds,settings.asr_finish_timeout_seconds or settings.model_timeout_seconds)+5
+    async def expire_stop_wait(awaitable,timeout):
+        if timeout==deadline and isinstance(awaitable,asyncio.Future) and not expired.is_set():
+            await wait_for(entered.wait(),2)
+            awaitable.cancel()
+            expired.set()
+            raise asyncio.TimeoutError
+        return await wait_for(awaitable,timeout)
+    monkeypatch.setattr(asyncio,'wait_for',expire_stop_wait)
+    stopping=asyncio.create_task(capture.stop())
+    try:
+        await wait_for(expired.wait(),3)
+        await wait_for(asyncio.shield(stopping),1)
+        owner=capture.task
+        stream_id=capture.stream_id
+        assert not owner.done()
+        assert capture.finalization_phase=='ARCHIVE_COMMIT'
+        assert capture.archived_pcm_bytes==0
+        await capture.start('second-start-during-archive')
+        assert capture.task is owner and capture.stream_id==stream_id
+        rejection=capture.ws.send_json.await_args.args[0]
+        assert rejection['code']=='already_recording'
+        assert rejection['request_id']=='second-start-during-archive'
+        with factory() as db:
+            row=db.get(Session,'lesson')
+            assert row.status=='processing' and row.active_stream_id==stream_id
+            assert db.query(AudioAsset).one().status!='ready'
+    finally:
+        release.set()
+        await wait_for(stopping,5)
+        await wait_for(asyncio.shield(capture.task),5)
+    with factory() as db:
+        assert db.query(AudioAsset).one().status=='ready'
+        assert db.get(Session,'lesson').status=='stopped'
+        assert not db.query(Event).filter_by(type='processing.failed').first()
+    assert capture.archived_pcm_bytes==640
 
 
 @pytest.mark.asyncio

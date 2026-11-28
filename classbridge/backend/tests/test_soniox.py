@@ -69,7 +69,7 @@ def test_late_endpoint_cannot_finalize_next_sentence_and_bare_endpoint_cannot_dr
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('failure',[None,'send','disconnect','drain','drain_heartbeat','auth','cancel','transport_close','handshake_timeout','prepare_cancel','heartbeat'])
+@pytest.mark.parametrize('failure',[None,'send','disconnect','drain','drain_heartbeat','auth','cancel','transport_close','handshake_timeout','prepare_cancel','heartbeat','result_backlog'])
 async def test_soniox_protocol_stop_errors_and_cleanup(monkeypatch,failure):
     before=set(asyncio.all_tasks());messages=asyncio.Queue();sent=[];closed=[];connections=[];ready=[];configured=asyncio.Event();ended=False
     async def tls():return True
@@ -89,6 +89,13 @@ async def test_soniox_protocol_stop_errors_and_cleanup(monkeypatch,failure):
             elif value=='':
                 ended=True
                 if failure in ('drain','drain_heartbeat'):return
+                if failure=='result_backlog':
+                    for index in range(65):
+                        await messages.put({'tokens':[
+                            token(str(index),index*20,(index+1)*20,True),
+                            {'text':'<end>','is_final':True},
+                        ]})
+                    return
                 await messages.put({'tokens':[token('교수님 question',0,20,True),{'text':'<end>','is_final':True}]})
                 await messages.put({'tokens':[],'finished':True})
             elif json.loads(value).get('type')=='ping':
@@ -126,6 +133,20 @@ async def test_soniox_protocol_stop_errors_and_cleanup(monkeypatch,failure):
         assert not ready and not any(isinstance(v,bytes) for v in sent)
     elif failure=='cancel':
         first=await anext(stream);assert not first['final'];await stream.aclose()
+    elif failure=='result_backlog':
+        config.asr_finish_timeout_seconds = .5
+        assert not (await anext(stream))['final']
+        async with asyncio.timeout(1):
+            while metrics.get('asr_final_received',0)<65:
+                await asyncio.sleep(.001)
+        await asyncio.sleep(config.asr_finish_timeout_seconds + .05)
+        delivered = []
+        with pytest.raises(ProviderError) as exc:
+            async for event in stream:
+                assert event['final']
+                delivered.append((event['sentence_id'],event['text']))
+        assert exc.value.code=='asr_result_backlog'
+        assert delivered==[(str(i+1),str(i)) for i in range(64)]
     elif failure and failure!='heartbeat':
         with pytest.raises(ProviderError) as exc:
             async for _ in stream:pass

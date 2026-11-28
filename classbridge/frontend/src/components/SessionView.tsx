@@ -1,4 +1,4 @@
-import { translationLanguageLabel, translationDirection } from "../lib/translationLanguages";
+import { translationLanguageLabel } from "../lib/translationLanguages";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
@@ -33,6 +33,7 @@ import { buildTimeline, incidentCode } from "../lib/timeline";
 import { recognitionStatusCode } from "../lib/captureHealth";
 import type { Citation, Preferences, Session, Stage } from "../lib/types";
 import { Chat } from "./Chat";
+import { TranscriptSegment } from "./TranscriptSegment";
 import { DocumentPreview, Library } from "./Library";
 import { Dialog } from "./ui/dialog";
 import { ASRSelector } from "./ASRModels";
@@ -257,6 +258,7 @@ export function SessionView({
     [documentsOpen, setDocumentsOpen] = useState(false);
   const list = useRef<HTMLDivElement>(null),
     end = useRef<HTMLDivElement>(null);
+  const refreshFollowTarget = useRef<(() => void) | null>(null);
   const followingRef = useRef(following);
   followingRef.current = following;
   useEffect(() => {
@@ -276,13 +278,29 @@ export function SessionView({
         if (Math.abs(bottom - el.scrollTop) > 1) el.scrollTo({ top: bottom, behavior: "auto" });
       });
     };
-    schedule();
     const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(schedule);
     observer?.observe(el);
-    const latest = end.current?.previousElementSibling;
-    if (latest) observer?.observe(latest);
-    return () => { observer?.disconnect(); if (frame !== undefined) window.cancelAnimationFrame(frame); };
-  }, [timeline, following, showOriginal, tab]);
+    let observedTail: Element | null = null;
+    const refreshTarget = () => {
+      const latest = end.current?.previousElementSibling ?? null;
+      if (latest !== observedTail) {
+        if (observedTail) observer?.unobserve(observedTail);
+        if (latest) observer?.observe(latest);
+        observedTail = latest;
+      }
+      schedule();
+    };
+    refreshFollowTarget.current = refreshTarget;
+    refreshTarget();
+    return () => {
+      refreshFollowTarget.current = null;
+      observer?.disconnect();
+      if (frame !== undefined) window.cancelAnimationFrame(frame);
+    };
+  }, [following, tab, session.id]);
+  useEffect(() => {
+    refreshFollowTarget.current?.();
+  }, [timeline, showOriginal]);
   useEffect(() => {
     const timer = setInterval(refresh, 5000);
     return () => clearInterval(timer);
@@ -877,25 +895,14 @@ export function SessionView({
               );
               const s = item.segment;
               return (
-              <article
-                className={`subtitle-segment ${!s.source_final ? "is-partial" : ""}`}
-                id={`sentence-${s.sentence_id}`}
+              <TranscriptSegment
                 key={item.key}
-              >
-                <div className="segment-meta">
-                  <span className="segment-time">
-                    {formatTime(s.start_ms)}
-                    <span>—</span>
-                    {s.end_time_state === "unknown" ? "?" : `${s.end_time_state === "provisional" ? "≈" : ""}${formatTime(s.end_ms)}`}
-                  </span>
-                  <span className="segment-status">
-                    {s.source_status === "interrupted" ? t("transcript.uncertain") : s.source_final ? (
-                      <><Check size={12} />{t("transcript.final")}</>
-                    ) : t("transcript.partial")}
-                  </span>
-                  {s.mode === "demo" && <span className="demo-mark">{t("transcript.demo")}</span>}
-                  <span className="revision">v{s.source_revision}</span>
-                  {s.speaker != null && (
+                segment={s}
+                target={target}
+                targetLabel={targetLabel}
+                showOriginal={showOriginal}
+                fontSize={preferences.subtitle_size || 24}
+                speakerButton={s.speaker != null && (
                     <button
                       className="text-button"
                       disabled={live.active || live.settling}
@@ -927,38 +934,10 @@ export function SessionView({
                         t("sessionExtra.speaker", { speaker: s.speaker })}
                     </button>
                   )}
-                </div>
-                {(showOriginal || s.source_status === "interrupted") && (
-                  <p className="source-text" lang="und">
-                    {!s.source_final && s.stable_preview !== undefined ? <>
-                      <span className="stable-source-preview" title={t("transcript.stable")}>{s.stable_preview}</span>
-                      <span className="unstable-source-tail" title={t("transcript.unstable")}>{s.unstable_tail}</span>
-                    </> : s.text || t("transcript.wait")}
-                  </p>
-                )}
-                <p
-                  lang={target}
-                  dir={translationDirection(target)}
-                  className={`translation-text ${!s.translation_final ? "temporary" : ""}`}
-                  style={{ fontSize: preferences.subtitle_size || 24 }}
-                >
-                  {s.source_status === "interrupted" ? t("translation.unconfirmed") : s.translation || (s.translation_status === "failed" ? t("translation.failed") : (
-                    <span className="translation-waiting">
-                      <span className="typing-dots">•••</span> {t("translation.wait", { language: targetLabel })}
-                    </span>
-                  ))}
-                </p>
-                {s.translation && s.translation_status === "failed" && <small className="temporary-label" role="status">{t("translation.updateFailed")}</small>}
-                {s.translation_final && <small className="translation-status">{t("translation.done", { language: targetLabel })}</small>}
-                {s.translation && !s.translation_final && s.translation_status !== "failed" && (
-                  <small className="temporary-label">
-                    {s.source_final ? t("translation.temporary", { language: targetLabel }) : s.preview_source_text ? t("translation.preview") : t("translation.revisable")}
-                  </small>
-                )}
-                {s.provenance === "user_correction" && <button className="text-button" onClick={() => void jumpEvidence(s.sentence_id, s.source_revision - 1)}>
+                correctionButton={s.provenance === "user_correction" && <button className="text-button" onClick={() => void jumpEvidence(s.sentence_id, s.source_revision - 1)}>
                   {t("sessionExtra.corrected", { revision: s.source_revision - 1 })}
                 </button>}
-              </article>
+              />
               );
             })}
             <div ref={end} className="subtitle-bottom" />

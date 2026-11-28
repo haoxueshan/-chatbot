@@ -96,4 +96,82 @@ async def main():
         'accuracy':'CER/WER/term accuracy unavailable: no labelled audio','results':results},indent=2))
 
 
-if __name__=='__main__':asyncio.run(main())
+async def profile(trace, params, sessions, first_ms, tail_ms):
+    stable, interval, max_wait, concurrency, rpm = params
+    config = Settings(_env_file=None, incremental_translation_enabled=True,
+                      preview_min_stable_seconds=stable, preview_interval_seconds=interval,
+                      preview_max_wait_seconds=max_wait, preview_concurrency=concurrency,
+                      preview_calls_per_minute=rpm, translation_emit_seconds=.1)
+    now = 0
+    sleepers = []
+    budget = PreviewBudget()
+    schedulers = []
+    published = [[] for _ in range(sessions)]
+    requests = [[] for _ in range(sessions)]
+
+    async def delay(ms):
+        future = asyncio.get_running_loop().create_future()
+        sleepers.append((now + ms, future))
+        await future
+
+    class MockMT:
+        def __init__(self, owner):
+            self.owner = owner
+
+        async def translate_stream(self, text, **kwargs):
+            requests[self.owner].append(text)
+            await delay(first_ms)
+            yield '课堂'
+            await delay(tail_ms)
+            yield '内容。'
+
+    for owner in range(sessions):
+        async def publish(*args, owner=owner):
+            published[owner].append(now)
+
+        schedulers.append(IncrementalTranslator(
+            config, f'fixture-{owner}', translation_spec(config, []), MockMT(owner),
+            publish, clock=lambda: 10 + now / 1000, budget=budget))
+
+    schedule = {round(at * 1000): (i, text) for i, (at, text) in enumerate(trace, 1)}
+    try:
+        for now in range(0, max(schedule) + 6001, 50):
+            for scheduler in schedulers:
+                if now in schedule:
+                    revision, text = schedule[now]
+                    scheduler.update('sentence', revision, text, 0, now)
+                scheduler.tick()
+            for due, future in sleepers:
+                if due <= now and not future.done():
+                    future.set_result(None)
+            sleepers[:] = [(due, f) for due, f in sleepers if not f.done()]
+            for _ in range(4):
+                await asyncio.sleep(0)
+        return [{
+            'first_source_to_first_server_publish_ms': times[0] - min(schedule) if times else None,
+            'requests': len(texts), 'request_source_characters': sum(map(len, texts)),
+            'cancelled': scheduler.metrics['cancelled'],
+        } for times, texts, scheduler in zip(published, requests, schedulers)]
+    finally:
+        for scheduler in schedulers:
+            await scheduler.close()
+
+
+async def compare_profiles():
+    profiles = {'baseline': (.25, .5, 2.4, 1, 40), 'A': (.25, .4, 1.5, 1, 40),
+                'B': (.2, .4, 1.2, 2, 60)}
+    traces = {**TRACES, 'short': [(.1, '오늘 수업입니다.')]}
+    results = {}
+    for name, trace in traces.items():
+        for sessions in (1, 2):
+            for speed, first, tail in [('normal', 450, 100), ('slow_first', 1500, 100),
+                                       ('slow_output', 450, 1200)]:
+                results[f'{name}/{sessions}/{speed}'] = {
+                    key: await profile(trace, params, sessions, first, tail)
+                    for key, params in profiles.items()}
+    print(json.dumps({'fixture': 'Virtual 50ms ticks; preview only; no DB, browser paint or paid calls.',
+                      'results': results}, indent=2))
+
+
+if __name__=='__main__':
+    asyncio.run(compare_profiles() if '--profiles' in sys.argv else main())

@@ -397,7 +397,19 @@ function visibleTranslation(
 ): TranslationSnapshot | undefined {
   if (!t || s.status === "interrupted") return undefined;
   if (t.preview_source_text !== undefined && !previewAllowed) return undefined;
-  const fallback=t.fallback_preview;
+  const fallback = t.fallback_preview;
+  if (fallback && previewAllowed && t.status === "partial" &&
+      matchesSource(s, t) && (s.status === "partial" || s.status === "final") &&
+      (t.preview_request_id ?? 0) > (fallback.preview_request_id ?? 0) &&
+      t.preview_source_text !== undefined &&
+      (t.preview_source_text === s.text ||
+       (s.status === "partial" && !!s.stable_preview?.trim() &&
+        t.preview_source_text === s.stable_preview.trim())) &&
+      /\p{L}[\s\S]*[\p{L}\p{N}]/u.test(t.text)) {
+    // A readable replacement may be shorter than the completed preview.
+    // Keep the fallback in state for failure; never splice the two outputs.
+    return t;
+  }
   if (fallback && previewAllowed && fallback.source_revision <= s.revision &&
       ((s.status === "partial" && previewCompatible(s.text,fallback.preview_source_text!)) ||
        (s.status === "final" && fallback.preview_source_text === s.text &&
@@ -418,13 +430,25 @@ function visibleTranslation(
   }
   return matchesSource(s, t) ? t : undefined;
 }
+const segmentProjection = new WeakMap<SourceState, {
+  translation: TranslationState | undefined;
+  previewAllowed: boolean;
+  segment: Segment;
+}>();
+
 export function orderedSegments(state: TranscriptState): Segment[] {
   return Object.values(state.sources)
     .filter((s) => s.status !== "retired")
     .map((s): Segment => {
-      const t = visibleTranslation(s, state.translations[identity(s)],
-        !state.closedStreams.includes(s.stream_id) && (!state.activeStream || state.activeStream === s.stream_id));
-      return {
+      const translation = state.translations[identity(s)];
+      const previewAllowed = !state.closedStreams.includes(s.stream_id) &&
+        (!state.activeStream || state.activeStream === s.stream_id);
+      const cached = segmentProjection.get(s);
+      if (cached && cached.translation === translation &&
+          cached.previewAllowed === previewAllowed &&
+          cached.segment.target_language === state.targetLanguage) return cached.segment;
+      const t = visibleTranslation(s, translation, previewAllowed);
+      const segment: Segment = {
         target_language: state.targetLanguage,
         sentence_id: s.sentence_id,
         stream_id: s.stream_id,
@@ -459,6 +483,8 @@ export function orderedSegments(state: TranscriptState): Segment[] {
         translation_event_seq: t?.translation_event_seq,
         latency: { ...s.latency, ...t?.latency },
       };
+      segmentProjection.set(s, { translation, previewAllowed, segment });
+      return segment;
     })
     .sort(
       (a, b) =>

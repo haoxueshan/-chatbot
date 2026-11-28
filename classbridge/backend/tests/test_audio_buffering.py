@@ -50,22 +50,47 @@ async def test_configured_jitter_preserves_every_admitted_sample(factory,delay):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('capacity',['audio','archive','archive_nodes','process'])
-async def test_overflow_closes_admission_before_slow_diagnostics(factory,monkeypatch,capacity):
+@pytest.mark.parametrize(('capacity','expected_code','reasons'),[
+    ('audio','audio_backlog',['audio_duration_limit']),
+    ('audio_nodes','audio_backlog',['audio_queue_node_limit']),
+    ('archive','audio_storage_backlog',['archive_duration_limit']),
+    ('archive_nodes','audio_storage_backlog',['archive_queue_node_limit']),
+    ('session','audio_memory_limit',['session_memory_limit']),
+    ('process','audio_memory_limit',['process_memory_limit']),
+    ('combined','audio_memory_limit',['session_memory_limit','process_memory_limit','audio_duration_limit']),
+])
+async def test_overflow_closes_admission_before_slow_diagnostics(factory,monkeypatch,capacity,expected_code,reasons):
     with factory() as db:seed(db,mode='real')
     c=LiveCapture(AsyncMock(),'lesson','alice');c.mode='real';c.ready=True;c.stream_id='stream';c.started=time.monotonic()
     c.task=asyncio.create_task(asyncio.Event().wait())
-    if capacity=='audio':c.received_audio_ms=8000 # Includes unsent batches/in-flight, not just queue nodes.
+    if capacity in ('audio','combined'):c.received_audio_ms=8000 # Includes unsent batches/in-flight.
+    if capacity=='audio_nodes':
+        c.queue=asyncio.Queue(maxsize=1)
+        await c.audio(bytes(2))
     if capacity=='archive':c.audio_file=object();c.archive_bytes=8000*32
     if capacity=='archive_nodes':c.audio_file=object();c.archive_queue.extend([bytes(2)]*4096);c.archive_bytes=8192
-    if capacity=='process':monkeypatch.setattr(settings,'audio_process_max_buffer_bytes',1000)
-    entered=asyncio.Event();release=asyncio.Event()
-    async def fail(*args):entered.set();await release.wait()
+    if capacity in ('process','combined'):monkeypatch.setattr(settings,'audio_process_max_buffer_bytes',1000)
+    if capacity in ('session','combined'):monkeypatch.setattr(settings,'audio_max_total_buffer_bytes',1000)
+    queued_before=c.queued_bytes
+    outstanding_before=c.outstanding_bytes()
+    entered=asyncio.Event();release=asyncio.Event();incident={}
+    async def fail(code,message,snapshot):
+        incident.update(code=code,snapshot=snapshot)
+        entered.set()
+        await release.wait()
     c.fail=fail;c.stop=AsyncMock();c.gap=AsyncMock()
     operation=asyncio.create_task(c.audio(bytes(640)))
     try:
-        await entered.wait();assert c.stopping and c.rejected_pcm_bytes==640
-        await c.audio(bytes(640));assert c.rejected_pcm_bytes==1280 and c.queued_bytes==0
+        await asyncio.wait_for(entered.wait(),2)
+        assert c.stopping and c.rejected_pcm_bytes==640
+        snapshot=incident['snapshot']
+        assert incident['code']==expected_code
+        assert snapshot['limit_reason']==reasons[0] and snapshot['limit_reasons']==reasons
+        assert snapshot['frame_bytes']==640
+        assert snapshot['outstanding_audio_ms']==outstanding_before/32
+        assert snapshot['server_queued_pcm_bytes']==queued_before
+        await c.audio(bytes(640));assert c.rejected_pcm_bytes==1280 and c.queued_bytes==queued_before
+        assert snapshot['rejected_pcm_bytes']==640 # First incident, not a live view.
         release.set();await operation
     finally:
         release.set();c.task.cancel();await asyncio.gather(operation,c.task,return_exceptions=True);captures.discard(c)

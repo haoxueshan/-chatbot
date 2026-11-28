@@ -60,6 +60,7 @@ async def test_invalid_final_storage_failure_and_conflicting_final_keep_evidence
     c.asr_provider=SimpleNamespace(supports_final_revisions=False)
     await c.consume(event(final=True));await c.consume(event(final=True,text='conflict'))
     assert c.asr_metrics['final_conflicts']==1
+    assert c.asr_metrics['asr_final_committed']==1
     with factory() as db:assert db.query(SegmentRevision).one().text=='한국어 English'
     # An evicted identity must consult durable evidence before accepting a partial.
     c.reset_source_state();await c.consume(event(text='late partial'))
@@ -67,6 +68,31 @@ async def test_invalid_final_storage_failure_and_conflicting_final_keep_evidence
     with factory() as db:db.get(Session,'lesson').active_stream_id=None;db.commit()
     await c.consume(event(sentence_id='2'))
     assert 'stream:2' not in c.unconfirmed
+
+
+@pytest.mark.asyncio
+async def test_final_committed_by_other_writer_is_confirmed_but_not_counted(factory, monkeypatch):
+    import app.ws.live as live
+    with factory() as db:
+        seed(db, mode='real')
+    capture = LiveCapture(AsyncMock(), 'lesson', 'alice')
+    capture.stream_id = 'stream'
+    save = live.save_final
+
+    def competing_commit(db, *args, **kwargs):
+        # Order the transactions deterministically: lookup has returned, but
+        # this capture has not yet attempted its version-protected write.
+        with factory() as other:
+            assert save(other, *args, **kwargs) is not None
+        return save(db, *args, **kwargs)
+
+    monkeypatch.setattr(live, 'save_final', competing_commit)
+    await capture.consume(event(final=True))
+    assert 'stream:1' in capture.finalized
+    assert capture.diagnostics()['asr_final_committed'] == 0
+    with factory() as db:
+        assert db.query(SegmentRevision).count() == 1
+        assert db.query(ProcessingTask).filter_by(kind='translate').count() == 1
 
 
 @pytest.mark.asyncio
@@ -91,12 +117,15 @@ async def test_partial_benchmark(factory,monkeypatch,version):
     c=module.LiveCapture(AsyncMock(),'lesson','alice');c.stream_id='stream';c.started=time.monotonic();c.target_language='zh-CN'
     c.update_legacy=lambda *a:None
     queue=ASRResultQueue(metrics)
-    async def produce():
-        for i in range(100):await queue.put(event(text='한국어 English '+str(i),end_ms=2500+i))
-    async def consume():
-        for _ in range(100):
-            stamp=time.perf_counter();await c.consume(await queue.get());times.append((time.perf_counter()-stamp)*1000)
-    await asyncio.gather(produce(),consume())
+    # Isolate the DB path: both versions must consume the same 100 updates.
+    # A burst into a full queue instead measures snapshot coalescing.
+    for i in range(100):
+        await queue.put(event(text='한국어 English '+str(i),end_ms=2500+i))
+        update=queue.get_nowait()
+        stamp=time.perf_counter()
+        await c.consume(update)
+        times.append((time.perf_counter()-stamp)*1000)
+    assert metrics['asr_partial_consumed']==100 and metrics['asr_partial_coalesced']==0
     partial_sessions,partial_selects=sessions,selects
     await c.consume(event(text='한국어 English 99',final=True,end_ms=2599))
     await c.consume(event(text='한국어 English 99',final=True,end_ms=2599))
