@@ -1,4 +1,7 @@
 export const captureZh = {
+  "transcript.manualCopy": "剪贴板不可用，请手动复制以下字幕（包含原文和译文）。",
+  "transcript.copyAll": "复制全部字幕",
+  "transcript.copied": "全部字幕已复制",
   "capture.flushing": "正在发送录音尾帧…",
   "capture.connected": "已连接",
   "capture.connecting": "连接中",
@@ -45,6 +48,9 @@ export const captureZh = {
 } as const;
 type CaptureLocale = Record<keyof typeof captureZh, string>;
 export const captureEn: CaptureLocale = {
+  "transcript.manualCopy": "Clipboard unavailable. Copy the captions below, including source and translation.",
+  "transcript.copyAll": "Copy all captions",
+  "transcript.copied": "All captions copied",
   "capture.flushing": "Sending remaining audio…",
   "capture.connected": "Connected",
   "capture.connecting": "Connecting",
@@ -90,6 +96,9 @@ export const captureEn: CaptureLocale = {
   "translation.revisable": "Temporary translation · May change with the transcript",
 };
 export const captureKo: CaptureLocale = {
+  "transcript.manualCopy": "클립보드를 사용할 수 없습니다. 아래 원문과 번역 자막을 직접 복사하세요.",
+  "transcript.copyAll": "전체 자막 복사",
+  "transcript.copied": "전체 자막을 복사했습니다",
   "capture.flushing": "남은 오디오 전송 중…",
   "capture.connected": "연결됨",
   "capture.connecting": "연결 중",

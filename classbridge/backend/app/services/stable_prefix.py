@@ -23,7 +23,13 @@ def preview_input_key(text):
 
 def preview_compatible(text, previous):
     # Display/request continuity only; durable final reuse still requires exact text.
-    return text.startswith(previous) or preview_input_key(text) == preview_input_key(previous)
+    if preview_input_key(text) == preview_input_key(previous):return True
+    if not previous or not text.startswith(previous):return False
+    # English negation/terms, digits and Korean endings can extend an existing
+    # word. A character prefix alone cannot validate that older translation.
+    word_end=bool(re.search(r'[A-Za-z0-9\u00c0-\u024f\uac00-\ud7a3]$',previous))
+    following=text[len(previous):len(previous)+1]
+    return not (word_end and following and following.isalnum())
 
 
 def complete_words(text):

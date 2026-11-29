@@ -54,11 +54,14 @@ export interface TranslationSnapshot {
   preview_source_text?: string;
   preview_request_id?: number;
   preview_complete?: boolean;
+  preview_validated?: boolean; // input was full source or its server-verified stable prefix
+  preview_invalidated?: boolean; // sticky for this request, even if ASR later reverts
   error?: string;
   latency?: Segment["latency"];
 }
 export interface TranslationState extends TranslationSnapshot {
   fallback_preview?: TranslationSnapshot; // one flat completed snapshot, never another fallback
+  visible_request_id?: number; // bounded display latch for the current request
 }
 export interface Segment {
   target_language?: TargetLanguage;
@@ -137,9 +140,12 @@ export interface Session {
   speaker_names?: Record<string, string>;
   tasks?: { id: string; kind: string; status: string; error?: string }[];
   gaps?: BridgeEvent[];
+  capture_diagnostic_event?: BridgeEvent | null;
+  capture_diagnostic_history?: BridgeEvent[];
 }
 export interface BridgeEvent extends Partial<Segment> {
   type: string;
+  diagnostic_saved_at?: string;
   event_id: string;
   event_seq: number;
   session_id: string;

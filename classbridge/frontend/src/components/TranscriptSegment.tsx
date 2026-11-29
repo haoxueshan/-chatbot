@@ -20,7 +20,7 @@ export const TranscriptSegment = memo(function TranscriptSegment({
 }: Props) {
   const { t } = useI18n();
   return (
-    <article className={`subtitle-segment ${!s.source_final ? "is-partial" : ""}`} id={`sentence-${s.sentence_id}`}>
+    <article className={`subtitle-segment ${!s.source_final ? "is-partial" : ""}`} id={`sentence-${s.sentence_id}`} data-timeline-key={`segment:${s.stream_id}:${s.sentence_id}`}>
       <div className="segment-meta">
         <span className="segment-time">
           {formatTime(s.start_ms)}<span>—</span>

@@ -107,8 +107,34 @@ async def compare_languages(provider_factory, path, **kwargs):
         if pcm_digest(path)!=expected:raise RuntimeError('Comparison input changed between runs')
         report=await evaluate_wav(provider_factory(),path,language_hints=hints,**kwargs)
         if report['pcm_sha256']!=expected:raise RuntimeError('Comparison input changed during replay')
+        report['evaluation_parameters']={'language_hints':hints}
         reports[name]=report
     return reports
+
+
+def audit_comparison(reports):
+    """Offline control audit of existing evaluation reports; never run a model.
+
+    Hashes must agree; each parameter map must be complete for that experiment.
+    This verifies declared controls, not the truth of external annotations or
+    a claimed provider configuration. It does not invent uncollected latency.
+    """
+    if not isinstance(reports,dict) or not reports:raise ValueError('Expected named evaluation reports')
+    allowed={'model_id','language_hints','max_sentence_silence','vad_model','acoustic_profile',
+             'context_digest','vocabulary_digest','audio_processing_digest'}
+    expected=None;baseline=None;runs=[]
+    for name,report in reports.items():
+        digest=report.get('pcm_sha256')
+        if not isinstance(digest,str) or not re.fullmatch('[0-9a-f]{64}',digest):raise ValueError('Missing shared PCM digest')
+        if expected is None:expected=digest
+        if digest!=expected:raise ValueError('Comparison PCM differs')
+        parameters=report.get('evaluation_parameters')
+        if not isinstance(parameters,dict) or set(parameters)-allowed:raise ValueError('Missing/unknown evaluation controls')
+        if baseline is None:baseline=parameters
+        if set(parameters)!=set(baseline):raise ValueError('Control maps must name the same factors')
+        changed=sorted(key for key in parameters if parameters[key]!=baseline[key])
+        runs.append({'name':name,'changed_parameters':changed,'confounded':len(changed)>1})
+    return {'mode':'offline_control_audit','pcm_sha256':expected,'runs':runs}
 
 
 def pcm_digest(path):
@@ -145,7 +171,8 @@ def main():
     import json
     from pathlib import Path
     parser=argparse.ArgumentParser(description='Explicit paid ASR WAV evaluation; no MT or automatic retry')
-    parser.add_argument('wav');parser.add_argument('--provider',default='aliyun')
+    parser.add_argument('wav',nargs='?');parser.add_argument('--provider',default='aliyun')
+    parser.add_argument('--audit-reports',help='Offline JSON control audit; no API authorization or credentials needed')
     parser.add_argument('--model',help='Explicit provider model ID (no automatic fallback)')
     parser.add_argument('--reference',help='UTF-8 manually corrected reference file')
     parser.add_argument('--terms',help='UTF-8 newline-separated technical terms')
@@ -153,7 +180,12 @@ def main():
     parser.add_argument('--allow-paid',action='store_true',help='Explicitly authorize one real ASR task')
     parser.add_argument('--compare-languages',action='store_true',help='With --allow-paid, authorize THREE sequential A/B/C tasks')
     args=parser.parse_args()
+    if args.audit_reports:
+        try:report=audit_comparison(json.loads(Path(args.audit_reports).read_text(encoding='utf-8')))
+        except (ValueError,OSError,TypeError,KeyError):parser.exit(1,'Invalid comparison reports; no API called\n')
+        print(json.dumps(report,ensure_ascii=False,indent=2));return
     if not args.allow_paid:parser.error('No API called. Real replay requires explicit --allow-paid authorization.')
+    if not args.wav:parser.error('A WAV path is required for authorized replay')
     # Import settings only after explicit authorization, never for offline scoring.
     from .factory import create_asr_provider
     from app.providers.errors import ProviderError

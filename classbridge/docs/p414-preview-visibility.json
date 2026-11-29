@@ -1,0 +1,126 @@
+{
+  "measurement": "virtual candidate formation to reducer-visible text, excludes browser paint",
+  "baseline": "04e11a87359035dc2a469514479f55c0943fdf7b",
+  "runs": [
+    {
+      "variant": "A",
+      "sessions": 1,
+      "before": {
+        "candidate_to_reducer_visible": {
+          "samples": 45,
+          "p50_ms": 900,
+          "p95_ms": 15860
+        },
+        "request_regressions_on_source_growth": 0
+      },
+      "after": {
+        "candidate_to_reducer_visible": {
+          "samples": 45,
+          "p50_ms": 850,
+          "p95_ms": 15860
+        },
+        "request_regressions_on_source_growth": 0
+      }
+    },
+    {
+      "variant": "B",
+      "sessions": 1,
+      "before": {
+        "candidate_to_reducer_visible": {
+          "samples": 45,
+          "p50_ms": 900,
+          "p95_ms": 15860
+        },
+        "request_regressions_on_source_growth": 0
+      },
+      "after": {
+        "candidate_to_reducer_visible": {
+          "samples": 45,
+          "p50_ms": 850,
+          "p95_ms": 15860
+        },
+        "request_regressions_on_source_growth": 0
+      }
+    },
+    {
+      "variant": "C",
+      "sessions": 1,
+      "before": {
+        "candidate_to_reducer_visible": {
+          "samples": 63,
+          "p50_ms": 840,
+          "p95_ms": 1350
+        },
+        "request_regressions_on_source_growth": 5
+      },
+      "after": {
+        "candidate_to_reducer_visible": {
+          "samples": 63,
+          "p50_ms": 840,
+          "p95_ms": 1350
+        },
+        "request_regressions_on_source_growth": 0
+      }
+    },
+    {
+      "variant": "A",
+      "sessions": 2,
+      "before": {
+        "candidate_to_reducer_visible": {
+          "samples": 50,
+          "p50_ms": 980,
+          "p95_ms": 22590
+        },
+        "request_regressions_on_source_growth": 0
+      },
+      "after": {
+        "candidate_to_reducer_visible": {
+          "samples": 50,
+          "p50_ms": 940,
+          "p95_ms": 22590
+        },
+        "request_regressions_on_source_growth": 0
+      }
+    },
+    {
+      "variant": "B",
+      "sessions": 2,
+      "before": {
+        "candidate_to_reducer_visible": {
+          "samples": 50,
+          "p50_ms": 980,
+          "p95_ms": 22590
+        },
+        "request_regressions_on_source_growth": 0
+      },
+      "after": {
+        "candidate_to_reducer_visible": {
+          "samples": 50,
+          "p50_ms": 940,
+          "p95_ms": 22590
+        },
+        "request_regressions_on_source_growth": 0
+      }
+    },
+    {
+      "variant": "C",
+      "sessions": 2,
+      "before": {
+        "candidate_to_reducer_visible": {
+          "samples": 70,
+          "p50_ms": 800,
+          "p95_ms": 21250
+        },
+        "request_regressions_on_source_growth": 8
+      },
+      "after": {
+        "candidate_to_reducer_visible": {
+          "samples": 70,
+          "p50_ms": 800,
+          "p95_ms": 21250
+        },
+        "request_regressions_on_source_growth": 0
+      }
+    }
+  ]
+}

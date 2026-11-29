@@ -18,6 +18,8 @@ from app.db import SessionLocal
 from app.providers.transport import blocking_call, PCM_BYTES_PER_MS, CaptureTransportMetrics
 from app.services.audio_diagnostics import captures, process_buffer_bytes, buffering_state, loop_health, recognition_progress, AudioRateMonitor
 from app.services.audio_flow import AudioByteLedger
+from app.services.audio_pressure import AudioPressurePolicy, pressure_reasons, set_optional_deferred
+from app.services.audio_diagnostics import failure_snapshot
 from app.models import Session, RecognitionStream, Event, AudioAsset, User, ProcessingTask, SegmentRevision, uid
 from app.services.events import emit, save_final, enqueue, save_interrupted, latest_segments
 from app.services.timing import captured_duration_ms
@@ -54,7 +56,7 @@ class LiveCapture:
         self.last_backlog_check=0;self.capture_ended=None;self.queued_bytes=0
         self.ready=False;self.request_id=None;self.captured_before=0
         self.audio_rates=AudioRateMonitor()
-        self.asr_metrics=CaptureTransportMetrics(self.audio_rates.record);self.failure_reported=False
+        self.asr_metrics=CaptureTransportMetrics(self.audio_rates.record,self.input_finished);self.failure_reported=False
         self.asr_provider=None;self.asr_snapshot=None;self.effective_asr=None
         self.asr_language_mode='auto'
         self.asr_acoustic_profile='far'
@@ -68,6 +70,7 @@ class LiveCapture:
         self.preview_terms=None
         self.dispatch_started=asyncio.Event()
         self.ready_transition=None
+        self.prepared_start=None
         self.database_lock=asyncio.Lock()
         self.queued_frames=0
         self.subtitle_send_wait_ms=0;self.pending_processing_tasks=0
@@ -75,6 +78,13 @@ class LiveCapture:
         self.buffers_released=False;self.stop_announced=False
         self.finalization_phase=None
         self.first_failure_code=None
+        self.first_failure_details=None;self.storage_failure_details=None
+        self.pressure=AudioPressurePolicy();self.pressure_reason=['unknown']
+        self.pressure_checked_at=0;self.health_wakeup=asyncio.Event()
+        self.archive_state='DISABLED'
+        self.db_samples=deque(maxlen=120)
+        self.lookup_samples=deque(maxlen=120)
+        self.source_commit_active=False
         self.confirmed_missing_pcm_bytes=0
         self.archived_pcm_bytes=0
 
@@ -108,7 +118,41 @@ class LiveCapture:
     async def write_database(self,function):
         # Preserve per-capture transaction ordering, including SQLite, while
         # the actual Session is created and closed entirely in the worker.
-        async with self.database_lock:return await blocking_call(function)
+        queued=time.monotonic()
+        async with self.database_lock:
+            self.asr_metrics['capture_db_lock_wait_ms']=round((time.monotonic()-queued)*1000,2)
+            started=time.monotonic()
+            try:return await blocking_call(function)
+            finally:
+                # Includes executor dispatch/connection/SQL; not model inference.
+                elapsed=(time.monotonic()-started)*1000
+                self.db_samples.append(elapsed)
+                self.asr_metrics['capture_db_operation_ms']=round(elapsed,2)
+                ordered=sorted(self.db_samples)
+                self.asr_metrics['capture_db_operation_p95_ms']=round(ordered[math.ceil(.95*len(ordered))-1],2)
+
+    def observe_pressure(self, sample=None, *, rejected=False):
+        stamp=time.monotonic()
+        if sample is None:
+            if not rejected and stamp-self.pressure_checked_at<.1:return
+            sample={**self.audio_rates.snapshot(outstanding_bytes=self.outstanding_bytes(),
+                capacity_bytes=self.audio_runtime['server_queue_max_ms']*PCM_BYTES_PER_MS),
+                **self.asr_metrics,**loop_health.snapshot(),
+                'archive_queue_ms':self.archive_bytes/PCM_BYTES_PER_MS,
+                'current_send_wait_ms':(stamp-self.asr_metrics['send_started_monotonic'])*1000 if self.asr_metrics.get('send_started_monotonic') else 0}
+        self.pressure_checked_at=stamp
+        changed=self.pressure.observe(sample,self.audio_runtime,stamp,rejected=rejected)
+        self.pressure_reason=pressure_reasons({**self.audio_runtime,**sample})
+        set_optional_deferred(self.session_id,self.stream_id,self.pressure.defer_optional,owner=self)
+        if self.preview:self.preview.admission_interval_seconds=self.pressure.preview_interval_seconds
+        if changed:self.health_wakeup.set()
+
+    def enter_phase(self, phase):
+        self.finalization_phase=phase
+        self.health_wakeup.set()
+
+    def input_finished(self):
+        if self.stopping:self.enter_phase('PROVIDER_FINISH')
 
     def capture_language(self):
         if self.target_language is None:
@@ -156,6 +200,14 @@ class LiveCapture:
         try:await asyncio.wait_for(locked_send(),timeout=10)
         finally:self.subtitle_send_wait_ms=round((time.monotonic()-stamp)*1000,2)
 
+    async def send_persisted(self,payload):
+        # DB commit may be observed by publisher before its worker returns to
+        # mark_ready(). Browser-visible readiness must follow loop installation.
+        if payload.get('ready') and payload.get('stream_id')==self.stream_id and self.ready_transition is not None:
+            await self.ready_transition.wait()
+            if not self.ready or self.stopping:return
+        await self.send(payload)
+
     async def transient(self,event_type,**fields):
         payload={'type':event_type,'event_id':uid(),'event_seq':0,'session_id':self.session_id,
           'stream_id':self.stream_id,'mode':self.mode,'target_language':self.capture_language(),**fields}
@@ -177,7 +229,7 @@ class LiveCapture:
                 await self.delivery_wakeup.wait()
                 if self.delivery_failed:raise self.delivery_failed
                 while self.delivery_pending:
-                    key=next(iter(self.delivery_pending))
+                    key=('capture.health',None) if ('capture.health',None) in self.delivery_pending else next(iter(self.delivery_pending))
                     await self.send(self.delivery_pending.pop(key))
                     if self.delivery_failed:raise self.delivery_failed
                 self.delivery_wakeup.clear()
@@ -189,6 +241,7 @@ class LiveCapture:
     def signal_stop(self):
         if not self.stopping:
             self.stopping=True;self.capture_ended=time.monotonic()
+            self.enter_phase('AUDIO_DRAIN')
             # If full, audio_iter sees stopping after the last queued frame.
             if not self.queue.full():self.queue.put_nowait(None)
 
@@ -228,6 +281,7 @@ class LiveCapture:
         try:await blocking_call(write)
         except Exception as exc:
             from app.providers.errors import ProviderError
+            self.archive_state='FAILED';self.health_wakeup.set()
             raise ProviderError('audio_storage_failed','保留音频写入失败，不能保证音频文件完整。') from exc
         finally:
             if written:self.archive_bytes-=len(batch);self.audio_bytes+=len(batch)
@@ -255,16 +309,19 @@ class LiveCapture:
             return
 
         previous_stream_id=self.stream_id
+        self.prepared_start=None
         try:
             try:
                 rejection=await blocking_call(self._prepare_start,request_id)
             except asyncio.CancelledError:
                 # blocking_call waits for its worker before propagating cancellation.
                 # Only this attempt's newly allocated stream can need compensation.
+                if self.prepared_start is not None:self._install_prepared_start()
                 if self.stream_id and self.stream_id!=previous_stream_id:
                     await blocking_call(self._cancel_prepared_start,self.stream_id,request_id)
                 raise
             if rejection is None:
+                self._install_prepared_start()
                 self.dispatch_started.clear()
                 self.ready_transition=None
                 self.task=asyncio.create_task(self.run())
@@ -301,7 +358,7 @@ class LiveCapture:
             db.commit()
 
     def _prepare_start(self,request_id):
-        """Return a public rejection only after the transaction has closed."""
+        """Worker-owned DB preparation; only the handoff container crosses threads."""
         with SessionLocal() as db:
             from app.services.asr_profiles import lock_owner,select
             from app.providers.asr.factory import create_asr_provider
@@ -311,57 +368,70 @@ class LiveCapture:
                 return {'code':'session_active','message':'会话正在另一连接中录音'}
             if db.query(ProcessingTask).filter(ProcessingTask.session_id==row.id,ProcessingTask.kind=='reprocess',ProcessingTask.status.in_(['pending','retry','running'])).first():
                 return {'code':'post_processing_active','message':'会后音频整理尚未完成，请等待处理结束后继续录音'}
-            self.asr_provider=None;self.asr_snapshot=None;self.effective_asr=None
+            provider=None;snapshot=None;effective=None;preferences={}
             if row.mode=='real':
                 from app.providers.errors import ProviderError
                 try:
-                    profile,self.asr_snapshot=select(db,db.get(User,self.user_id),row.asr_profile_id)
+                    profile,snapshot=select(db,db.get(User,self.user_id),row.asr_profile_id)
                     from app.services.asr_config_resolver import resolve_effective_asr_config
                     preferences=(db.get(User,self.user_id).settings or {})
-                    self.effective_asr=resolve_effective_asr_config(settings,self.asr_snapshot,preferences)
-                    self.asr_snapshot={**self.asr_snapshot,'effective':self.effective_asr.public_snapshot()}
-                    self.asr_provider=create_asr_provider(snapshot=self.asr_snapshot,effective=self.effective_asr)
-                    self.capture_preferences=dict(preferences)
-                    self.asr_provider.ensure_configured()
-                    row.asr_profile_id=profile.id;row.asr_snapshot=self.asr_snapshot
+                    effective=resolve_effective_asr_config(settings,snapshot,preferences)
+                    snapshot={**snapshot,'effective':effective.public_snapshot()}
+                    provider=create_asr_provider(snapshot=snapshot,effective=effective)
+                    provider.ensure_configured()
+                    row.asr_profile_id=profile.id;row.asr_snapshot=snapshot
                 except (ProviderError,HTTPException) as exc:
-                    details=exc.detail if isinstance(exc,HTTPException) else {'code':exc.code,'message':exc.message}
-                    return details
-            self.captured_before=captured_duration_ms(db,row.id)
-            if self.captured_before>=settings.capture_max_seconds*1000:
+                    return exc.detail if isinstance(exc,HTTPException) else {'code':exc.code,'message':exc.message}
+            captured_before=captured_duration_ms(db,row.id)
+            if captured_before>=settings.capture_max_seconds*1000:
                 return {'code':'application_duration_limit','message':'此会话已达到105分钟应用限制，请创建新会话'}
-            self.target_language=row.target_language
-            self.stream_id=uid();self.mode=row.mode;self.offset=row.duration_ms;self.started=0;self.stopping=False
-            self.ready=False;self.request_id=request_id
-            self.audio_rates=AudioRateMonitor()
-            self.asr_metrics=CaptureTransportMetrics(self.audio_rates.record);self.failure_reported=False
-            self.audio_runtime=settings.audio_runtime();self.ledger=AudioByteLedger();self.buffers_released=False
-            self.stop_announced=False;self.first_failure_code=None
-            self.finalization_phase=None
-            self.confirmed_missing_pcm_bytes=0
-            self.archived_pcm_bytes=0
-            self.subtitle_send_wait_ms=0;self.pending_processing_tasks=0
-            self.last_audio_at=None;self.level_window.clear()
-            self.preview=None
-            self.capture_ended=None;self.last_backlog_check=0
-            self.queue=asyncio.Queue(maxsize=4096)
-            self.queued_bytes=0;self.queued_frames=0;self.audio_queue_peak=0
-            self.archive_queue.clear();self.archive_bytes=0
-            self.delivery_pending.clear();self.delivery_failed=None;self.preview_terms=None
-            self.reset_source_state();self.last_translation={}
-            self.legacy_inputs.clear()
-            self.translation_metrics=dict.fromkeys(self.translation_metrics,0)
-            self.audio_id=None;self.audio_bytes=0
-            stream=RecognitionStream(id=self.stream_id,session_id=row.id,status='preparing',offset_ms=self.offset,mode=self.mode,asr_snapshot=self.asr_snapshot)
-            db.add(stream);db.flush();row.active_stream_id=self.stream_id;row.status='preparing'
-            emit(db,row,'session.state',state='preparing',status='preparing',request_id=self.request_id,
+            stream_id=uid()
+            prepared=dict(stream_id=stream_id,mode=row.mode,offset=row.duration_ms,request_id=request_id,
+                target_language=row.target_language,captured_before=captured_before,asr_provider=provider,
+                asr_snapshot=snapshot,effective_asr=effective,capture_preferences=dict(preferences))
+            stream=RecognitionStream(id=stream_id,session_id=row.id,status='preparing',offset_ms=row.duration_ms,mode=row.mode,asr_snapshot=snapshot)
+            db.add(stream);db.flush();row.active_stream_id=stream_id;row.status='preparing'
+            emit(db,row,'session.state',state='preparing',status='preparing',request_id=request_id,
                  message='正在准备识别服务，请稍候再说话')
             db.commit()
+            self.prepared_start=prepared
+
+    def _install_prepared_start(self):
+        prepared=self.prepared_start
+        if prepared is None:raise RuntimeError('Missing committed capture preparation')
+        for key,value in prepared.items():setattr(self,key,value)
+        self.prepared_start=None
+        self.started=0;self.stopping=False;self.ready=False
+        self.audio_rates=AudioRateMonitor()
+        self.asr_metrics=CaptureTransportMetrics(self.audio_rates.record,self.input_finished);self.failure_reported=False
+        self.audio_runtime=settings.audio_runtime();self.ledger=AudioByteLedger();self.buffers_released=False
+        self.stop_announced=False;self.first_failure_code=None
+        self.first_failure_details=None;self.storage_failure_details=None
+        self.pressure=AudioPressurePolicy();self.pressure_reason=['unknown'];self.pressure_checked_at=0
+        self.health_wakeup.clear();self.archive_state='DISABLED';self.db_samples.clear();self.lookup_samples.clear()
+        self.finalization_phase=None
+        self.source_commit_active=False
+        self.confirmed_missing_pcm_bytes=0
+        self.archived_pcm_bytes=0
+        self.subtitle_send_wait_ms=0;self.pending_processing_tasks=0
+        self.last_audio_at=None;self.level_window.clear()
+        self.preview=None
+        self.capture_ended=None;self.last_backlog_check=0
+        self.queue=asyncio.Queue(maxsize=4096)
+        self.queued_bytes=0;self.queued_frames=0;self.audio_queue_peak=0
+        self.archive_queue.clear();self.archive_bytes=0
+        self.delivery_pending.clear();self.delivery_failed=None;self.preview_terms=None
+        self.reset_source_state();self.last_translation={}
+        self.legacy_inputs.clear()
+        self.translation_metrics=dict.fromkeys(self.translation_metrics,0)
+        self.audio_id=None;self.audio_bytes=0
 
     async def mark_ready(self):
         if self.stopping:raise asyncio.CancelledError()
 
+        prepared={}
         def persist_ready():
+            offset=self.offset
             with SessionLocal() as db:
                 row=db.get(Session,self.session_id)
                 if not row or row.active_stream_id!=self.stream_id:raise asyncio.CancelledError()
@@ -370,35 +440,44 @@ class LiveCapture:
                         RecognitionStream.ended_ms>RecognitionStream.offset_ms).order_by(RecognitionStream.created_at).first()
                     if first:
                         origin=first.created_at.replace(tzinfo=timezone.utc) if first.created_at.tzinfo is None else first.created_at
-                        self.offset=max(row.duration_ms,int((datetime.now(timezone.utc)-origin).total_seconds()*1000))
-                        if self.offset>row.duration_ms+500:
-                            emit(db,row,'capture.gap',stream_id=self.stream_id,start_ms=row.duration_ms,end_ms=self.offset,
+                        offset=max(row.duration_ms,int((datetime.now(timezone.utc)-origin).total_seconds()*1000))
+                        if offset>row.duration_ms+500:
+                            emit(db,row,'capture.gap',stream_id=self.stream_id,start_ms=row.duration_ms,end_ms=offset,
                                  gap_kind='user_paused',incident_id=f'{self.stream_id}:pause',reason_code='between_captures',
-                                 duration_ms=self.offset-row.duration_ms,status='gap',message='两次采集之间的暂停或断线时段没有音频')
-                self.started=time.monotonic()
+                                 duration_ms=offset-row.duration_ms,status='gap',message='两次采集之间的暂停或断线时段没有音频')
+                prepared["started"]=time.monotonic()
+                prepared["offset"]=offset
                 stream=db.get(RecognitionStream,self.stream_id)
-                stream.status='active';stream.offset_ms=self.offset;stream.created_at=datetime.now(timezone.utc)
-                row.status='recording';row.duration_ms=self.offset
+                stream.status='active';stream.offset_ms=offset;stream.created_at=datetime.now(timezone.utc)
+                row.status='recording';row.duration_ms=offset
                 emit(db,row,'session.state',state='recording',status='recording',ready=True,request_id=self.request_id,
                      audio_runtime=self.audio_runtime,
-                     offset_ms=self.offset,captured_ms=self.captured_before,asr_language_mode=self.asr_language_mode,asr_acoustic_profile=self.asr_acoustic_profile,asr_enhancement=self.asr_enhancement,
+                     offset_ms=offset,captured_ms=self.captured_before,asr_language_mode=self.asr_language_mode,asr_acoustic_profile=self.asr_acoustic_profile,asr_enhancement=self.asr_enhancement,
                      **({'asr_provider':self.asr_snapshot['provider'],'asr_model':self.asr_snapshot['model_id'],
-                         'asr_effective_language_hints':list(self.asr_snapshot['language_hints'] or [])} if self.asr_snapshot else {}),
+                         'asr_effective_language_hints':list(self.effective_asr.language_hints if self.effective_asr else self.asr_snapshot['language_hints'] or [])} if self.asr_snapshot else {}),
                      message='模拟演示，不调用付费 API' if self.mode=='demo' else '识别服务已就绪，可以开始说话')
                 if row.retain_audio and self.mode=='real':
                     temp=Path(settings.data_dir)/'audio-temp';temp.mkdir(parents=True,exist_ok=True)
-                    self.audio_path=temp/(self.stream_id+'.wav')
-                    self.audio_file=wave.open(str(self.audio_path),'wb');self.audio_file.setnchannels(1);self.audio_file.setsampwidth(2);self.audio_file.setframerate(16000)
-                    asset=AudioAsset(id=uid(),session_id=row.id,stream_id=self.stream_id,storage_key=f'audio/{row.id}/{self.stream_id}.wav',offset_ms=self.offset,expires_at=datetime.now(timezone.utc)+timedelta(days=settings.audio_retention_days))
-                    db.add(asset);self.audio_id=asset.id;self.audio_bytes=0
+                    prepared['audio_path']=temp/(self.stream_id+'.wav')
+                    audio_file=wave.open(str(prepared['audio_path']),'wb')
+                    prepared['audio_file']=audio_file
+                    audio_file.setnchannels(1);audio_file.setsampwidth(2);audio_file.setframerate(16000)
+                    asset=AudioAsset(id=uid(),session_id=row.id,stream_id=self.stream_id,storage_key=f'audio/{row.id}/{self.stream_id}.wav',offset_ms=offset,expires_at=datetime.now(timezone.utc)+timedelta(days=settings.audio_retention_days))
+                    db.add(asset);prepared['audio_id']=asset.id
                 db.commit()
 
         transition=self.ready_transition=asyncio.Event()
         try:
             await blocking_call(persist_ready)
             if self.stopping:raise asyncio.CancelledError()
+            self.offset=prepared['offset'];self.started=prepared['started']
             self.ready=True
+            self.health_wakeup.set()
         finally:
+            # Joined worker resources are installed on the loop before cleanup.
+            for key in ('audio_path','audio_file','audio_id'):
+                if key in prepared:setattr(self,key,prepared[key])
+            if self.audio_file:self.archive_state='WRITING'
             transition.set()
 
     async def audio(self,data):
@@ -448,6 +527,8 @@ class LiveCapture:
                 'asr_model':(self.asr_snapshot or {}).get('model_id'),
             }
             self.signal_stop()  # No await between the admission decision and closing ingress.
+            self.observe_pressure(snapshot,rejected=True)
+            snapshot.update(pressure_state=self.pressure.state,pressure_reason=self.pressure_reason)
             message='保留音频写入达到容量上限，已停止采集。' if archive else '音频缓冲达到容量上限，已停止接收新音频；正在处理已接收音频。'
             await self.fail(code,message,snapshot)
             await self.gap('音频保存队列已满，当前帧未接收' if archive else '音频缓冲达到上限，当前帧未被接收',
@@ -460,6 +541,7 @@ class LiveCapture:
         self.audio_queue_peak=max(self.audio_queue_peak,self.queued_bytes)
         self.ledger.accept(frame_bytes,self.sent_bytes());self.last_audio_at=time.monotonic()
         self.audio_rates.record(accepted=frame_bytes)
+        self.observe_pressure()
         samples=array.array('h',data)
         if sys.byteorder!='little':samples.byteswap()
         if samples:self.level_window.append((self.last_audio_at,sum(x*x for x in samples),len(samples)))
@@ -471,12 +553,24 @@ class LiveCapture:
         stamp=time.monotonic()
         level=[(energy,count) for at,energy,count in self.level_window if stamp-at<=1]
         rms=math.sqrt(sum(e for e,_ in level)/sum(n for _,n in level)) if level else 0
+        rates=self.audio_rates.snapshot(outstanding_bytes=self.outstanding_bytes(),
+            capacity_bytes=self.audio_runtime['server_queue_max_ms']*PCM_BYTES_PER_MS)
         return {'queue_frames':self.queued_frames,'queued_audio_ms':self.queued_bytes/PCM_BYTES_PER_MS,
                 **self.ledger.snapshot(self.asr_metrics,sent=self.sent_bytes(),queued=self.queued_bytes,
                     archive_pending=self.archive_bytes,archived=self.archived_pcm_bytes),
                 'server_queued_pcm_bytes':self.queued_bytes,'archive_written_pcm_bytes':self.audio_bytes,
-                **self.audio_rates.snapshot(outstanding_bytes=self.outstanding_bytes(),
-                    capacity_bytes=self.audio_runtime['server_queue_max_ms']*PCM_BYTES_PER_MS),
+                **rates, **self.audio_runtime,
+                'pressure_state':self.pressure.state,'pressure_reason':list(self.pressure_reason),
+                'optional_work_deferred':self.pressure.defer_optional,
+                'finalization_phase':self.finalization_phase,'archive_state':self.archive_state,
+                'asr_provider':(self.asr_snapshot or {}).get('provider'),
+                'asr_model':(self.asr_snapshot or {}).get('model_id'),
+                'effective_language_hints':list((self.asr_snapshot or {}).get('effective',{}).get('language_hints',
+                    (self.asr_snapshot or {}).get('language_hints')) or []),
+                'finalization_active':list(dict.fromkeys([*([self.finalization_phase] if self.finalization_phase else []),
+                    *(['SOURCE_COMMIT'] if self.stopping and self.source_commit_active else [])])),
+                'effective_vad':{k:(self.asr_snapshot or {}).get('effective',{}).get(k) for k in
+                    ('vad_model','max_sentence_silence','multi_threshold_mode_enabled','speech_noise_threshold')},
                 'peak_outstanding_audio_ms':self.ledger.peak_outstanding/PCM_BYTES_PER_MS,
                 'recovery_buffer_pcm_bytes':0,'recovery_attempts':0,'rejected_pcm_bytes':self.rejected_pcm_bytes,
                 'uncertain_delivery_pcm_bytes':self.asr_metrics.get('uncertain_delivery_pcm_bytes',0),
@@ -486,14 +580,19 @@ class LiveCapture:
                 'buffer_total_bytes':self.buffer_bytes(),'process_buffer_total_bytes':process_buffer_bytes(),
                 'current_send_wait_ms':round((stamp-self.asr_metrics['send_started_monotonic'])*1000,2) if self.asr_metrics.get('send_started_monotonic') is not None else 0,
                 'first_failure_code':self.first_failure_code,
+                'first_failure_details':self.first_failure_details,
+                'storage_failure_details':self.storage_failure_details,
                 'confirmed_missing_pcm_bytes':self.confirmed_missing_pcm_bytes,
                 'capture_state':'STOPPING' if self.stopping else 'CAPTURING' if self.ready else 'PREPARING',
                 'asr_state':'FAILED' if self.failure_reported else 'DRAINING' if self.stopping else 'DEGRADED' if self.outstanding_bytes()/32>=self.audio_runtime['server_queue_high_water_ms'] else 'STREAMING' if self.ready else 'CONNECTING',
                 'processing_state':buffering_state(self.pending_processing_tasks,settings.processing_backlog_warning,
                     settings.processing_backlog_degraded,settings.processing_backlog_hard_limit),
                 **{key:self.asr_metrics.get(key,0) for key in ('asr_result_queue_size','asr_result_queue_peak',
-                    'asr_result_consume_ms','asr_result_consume_p95_ms','asr_partial_received','asr_partial_coalesced',
-                    'asr_final_received','asr_final_committed')},
+                    'asr_partial_received','asr_partial_coalesced',
+                    'asr_partial_consumed','asr_final_received','asr_final_committed','asr_result_queue_blocked_ms')},
+                **{key:self.asr_metrics.get(key) for key in ('asr_result_queue_wait_p95_ms','asr_result_consume_ms','asr_result_consume_p95_ms',
+                    'capture_db_operation_ms','capture_db_operation_p95_ms','capture_db_lock_wait_ms',
+                    'source_lookup_ms','source_lookup_p95_ms','source_commit_ms')},
                 **loop_health.snapshot(),
                 **recognition_progress(self.asr_metrics,stamp,started=self.started,last_audio=self.last_audio_at,
                     input_dbfs=20*math.log10(max(rms,1)/32768),backlog_ms=self.outstanding_bytes()/32,
@@ -543,16 +642,26 @@ class LiveCapture:
         await self.write_database(persist)
 
     async def fail(self,code,message,diagnostics=None):
-        if self.failure_reported:return
-        self.failure_reported=True;self.first_failure_code=code
+        storage=code in ('audio_storage_failed','source_storage_failed','archive_commit_failed','source_commit_failed')
+        if self.failure_reported and (not storage or (self.storage_failure_details or {}).get('code')==code):return
+        first=not self.failure_reported
+        self.failure_reported=True
+        if first:self.first_failure_code=code
         details={**self.diagnostics(),**(diagnostics or {})}
+        snapshot=failure_snapshot(code,details,provider=(self.asr_snapshot or {}).get('provider'),
+            model_id=(self.asr_snapshot or {}).get('model_id'),occurred_at=datetime.now(timezone.utc).isoformat())
+        if first:self.first_failure_details=snapshot
+        if storage:self.storage_failure_details=snapshot
+        details.update(first_failure_code=self.first_failure_code,first_failure_details=self.first_failure_details,
+            storage_failure_details=self.storage_failure_details)
+        self.health_wakeup.set()
         logger.warning('capture_failed session_id=%s stream_id=%s code=%s diagnostics=%s',self.session_id,self.stream_id,code,details)
         def persist():
             with SessionLocal() as db:
                 row=db.get(Session,self.session_id)
                 if row:
                     emit(db,row,'processing.failed',stream_id=self.stream_id,request_id=self.request_id,
-                         incident_id=f'{self.request_id or self.stream_id}:failure',
+                         incident_id=f'{self.request_id or self.stream_id}:failure' if first else f'{self.request_id or self.stream_id}:storage:{code}',
                          code=str(code),message=str(message)[:500],status='failed',diagnostics=details)
                     db.commit()
         await self.write_database(persist)
@@ -577,13 +686,13 @@ class LiveCapture:
         drain_timeout=max(settings.model_timeout_seconds,settings.asr_finish_timeout_seconds or settings.model_timeout_seconds)+5
         try:await asyncio.wait_for(asyncio.shield(self.task),timeout=drain_timeout)
         except asyncio.TimeoutError:
-            if self.finalization_phase is not None:
+            if self.finalization_phase in ('CLEANUP','TRANSLATION_HANDOFF','ARCHIVE_COMMIT','SOURCE_COMMIT'):
                 # The caller's deadline does not revoke the finalizer's ownership.
                 # run() still publishes the terminal state after the actual commit.
                 logger.warning('capture_stop_wait_elapsed session_id=%s stream_id=%s phase=%s',
                                self.session_id,self.stream_id,self.finalization_phase)
                 return
-            await self.fail('upstream_drain_timeout','上游收尾超时，末尾音频可能未识别。')
+            await self.fail('audio_drain_timeout' if self.outstanding_bytes() else 'provider_finish_timeout','音频排空或识别收尾超时，末尾音频可能未识别。')
             self.task.cancel()
             await self.gap('上游收尾超时，末尾音频可能未恢复',None)
             await asyncio.gather(self.task,return_exceptions=True)
@@ -630,6 +739,8 @@ class LiveCapture:
         from app.services.stable_prefix import complete_expression,preview_input_key
         self.translation_tasks={sid:t for sid,t in self.translation_tasks.items() if not t.done()}
         stamp=time.monotonic()
+        interval=self.pressure.preview_interval_seconds
+        if interval is None:return
         for sid,entry in self.legacy_inputs.items():
             if self.stopping or sid in self.finalized:continue
             if stamp-entry.updated_at>settings.preview_ttl_seconds:continue
@@ -639,7 +750,7 @@ class LiveCapture:
             if digest in entry.attempted:
                 self.translation_metrics['duplicate_mt_suppressed']+=1;continue
             if sid in self.translation_tasks or len(self.translation_tasks)>=2:continue
-            if stamp-entry.last_request_at<settings.preview_interval_seconds:continue
+            if stamp-entry.last_request_at<max(settings.preview_interval_seconds,interval):continue
             quiet=stamp-(entry.changed_at if entry.changed_at is not None else entry.first_at)
             short_ready=complete_expression(text) and quiet>=max(.35,settings.preview_min_stable_seconds)
             if not entry.requested_text and len(text)<12 and not short_ready and stamp-entry.first_at<settings.preview_max_wait_seconds:continue
@@ -764,7 +875,12 @@ class LiveCapture:
         def lookup():
             with SessionLocal() as db:
                 return lookup_transcript(db,self.session_id,self.user_id,self.stream_id,update,sid in self.current_revisions)
+        lookup_at=time.monotonic()
         allowed,saved_revision,duplicate=await blocking_call(lookup)
+        elapsed=(time.monotonic()-lookup_at)*1000
+        self.lookup_samples.append(elapsed)
+        self.asr_metrics['source_lookup_ms']=round(elapsed,2)
+        self.asr_metrics['source_lookup_p95_ms']=round(sorted(self.lookup_samples)[math.ceil(.95*len(self.lookup_samples))-1],2)
         if not allowed:return
         if saved_revision is not None:
             self.current_revisions[sid]=saved_revision;self.finalized.add(sid);self.trim_source_cache()
@@ -802,7 +918,14 @@ class LiveCapture:
                         return persist_final_update(db,self.session_id,self.stream_id,update,revision,save=save_final,
                             latency={'source_first_ms':max(0,int((self.first_seen[sid]-self.started)*1000)-int(event.get('start_ms') or 0)),
                                      'source_final_ms':max(0,int((stamp-self.started)*1000)-int(event.get('end_ms') or 0)),**preview_latency},preview_candidate=candidate,preview_handoff=lease)
-                persistence = await self.write_database(persist_final)
+                commit_at=time.monotonic()
+                self.source_commit_active=True
+                if self.stopping:self.health_wakeup.set()
+                try:persistence = await self.write_database(persist_final)
+                finally:
+                    self.source_commit_active=False
+                    if self.stopping:self.health_wakeup.set()
+                self.asr_metrics['source_commit_ms']=round((time.monotonic()-commit_at)*1000,2)
                 if persistence is None:return
             except Exception as exc:
                 raise ProviderError('source_storage_failed','正式原文保存失败，未标记定稿成功；请检查数据库。',diagnostics={'exception_type':type(exc).__name__}) from exc
@@ -922,20 +1045,18 @@ class LiveCapture:
                  'retryable':bool(isinstance(exc,ProviderError) and exc.retryable)})
             if self.ready and not self.stopping:await self.gap('识别任务异常结束，部分音频的识别结果尚未确认',None,kind='asr_interrupted')
         finally:
-            self.finalization_phase='CLEANUP'
+            self.enter_phase('CLEANUP')
             self.dispatch_started.set()
             self.signal_stop()
-            children=[t for t in (processing,maintenance,archive,self.delivery) if t]
+            children=[t for t in (processing,maintenance,archive) if t]
             for child in children:child.cancel()
             await asyncio.gather(*children,return_exceptions=True)
-            self.delivery=None;self.delivery_pending.clear();self.delivery_wakeup.clear()
             periodic.cancel()
-            health.cancel()
-            await asyncio.gather(periodic,health,return_exceptions=True)
+            await asyncio.gather(periodic,return_exceptions=True)
             if preview_timer:
                 preview_timer.cancel()
                 await asyncio.gather(preview_timer,return_exceptions=True)
-            self.finalization_phase='TRANSLATION_HANDOFF'
+            self.enter_phase('TRANSLATION_HANDOFF')
             await self.drain_final_translations()
             if self.preview:await self.preview.close()
             for t in self.translation_tasks.values():t.cancel()
@@ -943,7 +1064,8 @@ class LiveCapture:
             self.translation_tasks.clear()
             self.legacy_inputs.clear()
             if self.audio_file:
-                self.finalization_phase='ARCHIVE_COMMIT'
+                self.enter_phase('ARCHIVE_COMMIT')
+                self.archive_state='COMMITTING'
                 saved_audio=False
                 try:
                     if archive and archive.done() and not archive.cancelled() and archive.exception():raise archive.exception()
@@ -974,7 +1096,9 @@ class LiveCapture:
                     # A stored WAV is not a published recording until its asset commits.
                     self.archived_pcm_bytes=self.audio_bytes
                     saved_audio=True
+                    self.archive_state='SAVED'
                 except Exception as exc:
+                    self.archive_state='FAILED'
                     def mark_archive_failed():
                         with SessionLocal() as db:
                             asset=db.get(AudioAsset,self.audio_id)
@@ -998,12 +1122,12 @@ class LiveCapture:
                     if saved_audio:
                         with contextlib.suppress(OSError):
                             await blocking_call(lambda:self.audio_path.unlink(missing_ok=True))
-            self.finalization_phase='CLEANUP'
+            self.enter_phase('CLEANUP')
             try:
                 # Account BEFORE releasing queues. send() completion is not an
                 # ASR acknowledgement; an interrupted send remains uncertain.
                 self.asr_metrics['unsent_pcm_bytes']=max(0,self.outstanding_bytes()-self.asr_metrics.get('uncertain_delivery_pcm_bytes',0))
-                final_diagnostics={**self.diagnostics(),'capture_state':'STOPPED',
+                final_diagnostics={**self.diagnostics(),'capture_state':'STOPPED','finalization_phase':'DONE',
                     'asr_state':'FAILED' if self.failure_reported else 'CLOSED'}
                 def finalize():
                     with SessionLocal() as db:
@@ -1031,29 +1155,43 @@ class LiveCapture:
                         db.commit()
                 await self.write_database(finalize)
                 self.unconfirmed.clear()
+                self.enter_phase('DONE')
             except Exception as exc:
                 logger.error('source_cleanup_failed session_id=%s stream_id=%s exception_type=%s',self.session_id,self.stream_id,type(exc).__name__)
                 with contextlib.suppress(Exception):
+                    await self.fail('source_storage_failed','未确认原文或停止状态保存失败，请检查数据库。')
+                with contextlib.suppress(Exception):
                     await self.transient('processing.failed',request_id=self.request_id,code='source_storage_failed',
-                        message='未确认原文或停止状态保存失败；不能保证刷新后恢复，请检查数据库。',status='failed')
+                        message='未确认原文或停止状态保存失败；不能保证刷新后恢复，请检查数据库。',status='failed',diagnostics=self.diagnostics())
             finally:
                 self.asr_metrics['unsent_pcm_bytes']=max(0,self.outstanding_bytes()-self.asr_metrics.get('uncertain_delivery_pcm_bytes',0))
                 while not self.queue.empty():self.queue.get_nowait()
                 self.queued_bytes=0;self.queued_frames=0;self.archive_queue.clear();self.archive_bytes=0
                 self.buffers_released=True;captures.discard(self)
+                set_optional_deferred(self.session_id,self.stream_id,False)
+                health.cancel()
+                if self.delivery:self.delivery.cancel()
+                await asyncio.gather(*[t for t in (health,self.delivery) if t],return_exceptions=True)
+                self.delivery=None;self.delivery_pending.clear();self.delivery_wakeup.clear()
 
 
     async def report_health(self):
         while True:
-            await asyncio.sleep(2)
-            if self.mode=='real' and self.ready and not self.stopping:
-                await self.transient('capture.health',status='recording',diagnostics=self.diagnostics())
+            try:await asyncio.wait_for(self.health_wakeup.wait(),2)
+            except asyncio.TimeoutError:pass
+            self.health_wakeup.clear()
+            if self.mode=='real' and self.ready and not self.delivery_failed:
+                snapshot=self.diagnostics()
+                self.observe_pressure(snapshot)
+                snapshot.update(pressure_state=self.pressure.state,pressure_reason=list(self.pressure_reason))
+                await self.transient('capture.health',request_id=self.request_id,
+                    status='processing' if self.stopping else 'recording',diagnostics=snapshot)
 
     async def periodic_summary(self):
         reported=False
         while True:
             await asyncio.sleep(settings.summary_interval_seconds)
-            if not self.ready or self.pending_processing_tasks>=settings.processing_backlog_degraded:continue
+            if not self.ready or self.stopping or self.pressure.defer_optional or self.pending_processing_tasks>=settings.processing_backlog_degraded:continue
             def summarize():
                 with SessionLocal() as db:
                     row=db.get(Session,self.session_id)
@@ -1106,7 +1244,7 @@ async def websocket_session(ws:WebSocket,session_id:str,after_seq:int=0):
                     events=db.query(Event).filter(Event.session_id==session_id,Event.event_seq>seq).order_by(Event.event_seq).limit(500).all()
                     return [(e.event_seq,e.type,e.payload) for e in events]
             for number,event_type,payload in await blocking_call(read_events):
-                if event_type!=RETIRED_EVENT_TYPE:await capture.send(payload)
+                if event_type!=RETIRED_EVENT_TYPE:await capture.send_persisted(payload)
                 seq=number
             await asyncio.sleep(.12)
 

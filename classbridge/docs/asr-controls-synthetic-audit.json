@@ -1,0 +1,54 @@
+{
+  "mode": "offline_control_audit",
+  "pcm_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "runs": [
+    {
+      "name": "synthetic_auto_800_far",
+      "changed_parameters": [],
+      "confounded": false
+    },
+    {
+      "name": "synthetic_ko_en_800_far",
+      "changed_parameters": [
+        "language_hints"
+      ],
+      "confounded": false
+    },
+    {
+      "name": "synthetic_ko_800_far",
+      "changed_parameters": [
+        "language_hints"
+      ],
+      "confounded": false
+    },
+    {
+      "name": "synthetic_auto_500_far",
+      "changed_parameters": [
+        "max_sentence_silence"
+      ],
+      "confounded": false
+    },
+    {
+      "name": "synthetic_auto_1200_far",
+      "changed_parameters": [
+        "max_sentence_silence"
+      ],
+      "confounded": false
+    },
+    {
+      "name": "synthetic_auto_800_near",
+      "changed_parameters": [
+        "acoustic_profile"
+      ],
+      "confounded": false
+    },
+    {
+      "name": "synthetic_confounded_example",
+      "changed_parameters": [
+        "language_hints",
+        "max_sentence_silence"
+      ],
+      "confounded": true
+    }
+  ]
+}

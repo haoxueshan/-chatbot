@@ -5,6 +5,7 @@ import { isCurrentCaptureEvent } from "./captureEvents";
 import { applyEvent, initialTranscript, orderedSegments } from "./events";
 import type { BridgeEvent, Session } from "./types";
 import type { CaptureHealth } from "./captureHealth";
+import { captureLifecycle } from "./captureLifecycle";
 import type { ASRLanguageMode } from "./asrLanguages";
 import { browserAudioLimits, type AudioRuntime } from "./audioRuntime";
 
@@ -35,9 +36,19 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
     session.captured_ms ?? session.duration_ms ?? 0,
   );
   const [notice, setNotice] = useState("");
-  const [health, setHealth] = useState<CaptureHealth>();
+  const [health, setHealth] = useState<CaptureHealth | undefined>(session.capture_diagnostic_event?.diagnostics);
+  const [healthObservedAt,setHealthObservedAt] = useState<number | null>(null);
+  const healthSequence = useRef(session.capture_diagnostic_event?.event_seq ?? 0);
+  const recordHealth = useCallback((value: CaptureHealth, seq = 0) => {
+    healthSequence.current=Math.max(healthSequence.current,seq);
+    setHealth(value);setHealthObservedAt(Date.now());
+  },[]);
   const [asrLanguageMode, setAsrLanguageMode] = useState<ASRLanguageMode>();
-  const [effectiveASR, setEffectiveASR] = useState<{provider?: string; model?: string; hints?: string[]}>();
+  const [effectiveASR, setEffectiveASR] = useState<{provider?: string; model?: string; hints?: string[]} | undefined>({
+    provider:session.capture_diagnostic_event?.diagnostics?.asr_provider ?? undefined,
+    model:session.capture_diagnostic_event?.diagnostics?.asr_model ?? session.asr_snapshot?.model_id,
+    hints:session.capture_diagnostic_event?.diagnostics?.effective_language_hints,
+  });
   const [asrEnhancement, setAsrEnhancement] =
     useState<BridgeEvent["asr_enhancement"]>();
   const [gaps, setGaps] = useState<BridgeEvent[]>(session.gaps || []);
@@ -65,7 +76,6 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
     generation.current++;
     flushGeneration.current = null;
     setFlushing(false);
-    setEffectiveASR(undefined);
     clearTimeout(readyTimer.current);
     setPreparing(false);
     audio.current?.stop();
@@ -125,6 +135,13 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
       stop(); // All accepted port frames have already reached socket.send().
     });
   }, [stop]);
+  useEffect(() => {
+    const event=session.capture_diagnostic_event;
+    if (!captureRequest.current && event?.diagnostics && event.event_seq >= healthSequence.current) {
+      healthSequence.current=event.event_seq;
+      setHealth(event.diagnostics);
+    }
+  },[session.capture_diagnostic_event]);
   useEffect(() => {
     if (!activeRef.current) {
       total.current = session.captured_ms ?? session.duration_ms;
@@ -188,11 +205,12 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
         if (e.type === "connection.pong") return;
         if (e.type === "capture.health") {
           if (
-            activeRef.current &&
+            !!captureRequest.current &&
+            isCurrentCaptureEvent(e,captureRequest.current,activeStream.current,requestSequence.current) &&
             e.stream_id === activeStream.current &&
             e.diagnostics
           )
-            setHealth(e.diagnostics);
+            recordHealth(e.diagnostics,e.event_seq);
           return;
         }
         sequence.current = Math.max(sequence.current, e.event_seq || 0);
@@ -204,11 +222,12 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
           requestSequence.current,
         );
         if (e.type === "processing.failed") {
+          if (currentCapture && e.diagnostics) recordHealth(e.diagnostics,e.event_seq);
           if (e.task_kind || currentCapture || !captureRequest.current)
             setNotice(e.message || "处理失败，请检查设置或重试");
           if (activeRef.current && currentCapture) {
             captureFailed.current=true;
-            if (e.diagnostics) setHealth(e.diagnostics);
+            if (e.diagnostics) recordHealth(e.diagnostics,e.event_seq);
             // A rejected start never created an upstream capture to drain.
             if (!e.event_seq) startSent.current = false;
             stop();
@@ -264,13 +283,12 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
             ["stopped", "completed", "idle", "failed"].includes(state || "") &&
             currentCapture
           ) {
-            if (e.diagnostics) setHealth(e.diagnostics);
+            if (e.diagnostics) recordHealth(e.diagnostics,e.event_seq);
             generation.current++;
             flushGeneration.current = null;
             setFlushing(false);
             captureRequest.current = null;
             activeStream.current = null;
-            setEffectiveASR(undefined);
             clearTimeout(readyTimer.current);
             setPreparing(false);
             startSent.current = false;
@@ -374,7 +392,7 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
     }
     if (activeRef.current || settling) return;
     setNotice("");
-    setHealth(undefined);
+    setHealth(undefined);setHealthObservedAt(null);
     setAsrLanguageMode(undefined);
     setEffectiveASR(undefined);
     setAudioQuality(undefined);setAppliedAudio(undefined);
@@ -480,6 +498,8 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
     elapsed,
     notice,
     health,
+    healthObservedAt,
+    lifecycle:captureLifecycle({active,preparing,flushing,settling,elapsed},health),
     browserBufferMs,
     browserBufferWarning:browserBufferMs>=audioLimits.current.warning,
     asrLanguageMode,

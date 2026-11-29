@@ -148,6 +148,7 @@ class IncrementalTranslator:
         self.sentences = OrderedDict()
         self.tasks = set()
         self.closed = False
+        self.admission_interval_seconds = 0
         self.metrics = {'requests': 0, 'completed': 0, 'cancelled': 0, 'failed': 0, 'suppressed': 0, 'duplicate_mt_suppressed':0}
 
     def _cancel(self, entry):
@@ -217,6 +218,9 @@ class IncrementalTranslator:
     def tick(self):
         if self.closed:
             return
+        if self.admission_interval_seconds is None:
+            self.budget.withdraw(self)
+            return  # Existing paid requests retain their ownership and slot.
         stamp = self.clock()
         self.expire(stamp)
         eligible = False
@@ -228,7 +232,7 @@ class IncrementalTranslator:
             if text and digest in entry.attempted:self.metrics['duplicate_mt_suppressed']+=1
             if not text or digest in entry.attempted or len(entry.attempted) >= 64:
                 continue
-            if stamp - entry.last_request_at < self.settings.preview_interval_seconds:
+            if stamp - entry.last_request_at < max(self.settings.preview_interval_seconds, self.admission_interval_seconds):
                 continue
             if entry.requested_text and (entry.requested_text.startswith(text) or
                 not worth_refresh(entry.requested_text,text,stamp-entry.last_request_at,self.settings)):

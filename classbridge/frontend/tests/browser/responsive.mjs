@@ -193,24 +193,27 @@ if (phase === 'after') {
       ws.event({type:'session.state',session_id:id,stream_id:'fixture-stream',request_id:request,state:'recording',ready:true,event_seq:1});
       ws.event({type:'capture.health',session_id:id,stream_id:'fixture-stream',diagnostics:{
         received_audio_ms:5000,sent_audio_ms:1500,queued_audio_ms:3500,input_dbfs:-25,
-        buffer_state:'DEGRADED',capture_state:'CAPTURING',asr_state:'DEGRADED',current_send_wait_ms:3000,
+        buffer_state:'DEGRADED',pressure_state:'DEGRADED',outstanding_audio_ms:4500,server_queue_max_ms:8000,
+        last_audio_age_ms:20,last_transcript_age_ms:100,archive_state:'DISABLED',
+        capture_state:'CAPTURING',asr_state:'DEGRADED',current_send_wait_ms:3000,
         pending_processing_tasks:200,processing_state:'DEGRADED',asr_result_queue_size:3,event_loop_lag_ms:5}});
       for(const [index,kind] of ['audio_delayed','asr_result_uncertain'].entries())ws.event({
         type:'capture.gap',session_id:id,stream_id:'fixture-stream',event_id:`incident-${index}`,event_seq:2+index,
         incident_id:'mock-capture:failure',gap_kind:kind,start_ms:90000,duration_ms:null,message:kind==='audio_delayed'?'Mock 音频延迟':'Mock 识别结果未确认'});
     },lesson.id);
     await page.locator('.capture-health').waitFor();
-    await page.locator('.capture-health > summary').click();
+    await page.locator('.capture-diagnostics > summary').click();
     const healthText = await page.locator('.capture-health').innerText();
     assert.match(healthText, /当前发送等待\s*3000\s*(?:ms\b|毫秒)/);
-    assert.match(healthText, /待转发\s*3500\s*(?:ms\b|毫秒)/);
+    assert.match(healthText, /服务器队列内部等待\s*3500\s*(?:ms\b|毫秒)/);
+    assert.match(healthText, /4\.5 \/ 8\.0 s/,'total backlog includes batch/inflight, not just queue');
     const markers = page.locator('.gap-marker');
     await markers.filter({hasText:'识别结果待确认'}).first().waitFor({state:'visible'});
     assert.equal(await markers.count(),1,'同一 incident 的两个事件只显示一个时间轴标记');
     await checkLayout('audio diagnostics','.capture-health');
     await page.screenshot({path:resolve(output,'mobile-audio-diagnostics.png')});
     assert.equal(await page.getByRole('button',{name:'停止模拟',exact:true}).isVisible(),true);
-    await page.locator('.capture-health > summary').click();
+    await page.locator('.capture-diagnostics > summary').click();
   }
   await page.getByRole('button',{name:'停止模拟',exact:true}).click();
   // Short viewport models available layout space only; this is NOT a native Safari keyboard test.
@@ -235,7 +238,7 @@ if (phase === 'after') {
   await checkLayout('long subtitles','.subtitle-list');
   assert.equal(await page.locator('.subtitle-segment').count(),31,'all historical rows remain');
   if (process.env.AUDIT_LONG_TRANSCRIPT === '1') {
-    const original = lesson.segments;
+    const original = lesson.segments, originalStages=lesson.stages;
     const samples = [];
     try {
       for (const count of [500, 1000, 3000, 5000]) {
@@ -243,6 +246,7 @@ if (phase === 'after') {
           ...original[i % original.length], id:`perf-${i}`, sentence_id:`perf-${i}`,
           start_ms:i*1000, end_ms:i*1000+900
         }));
+        lesson.stages=count===5000 ? [{id:'viewport-stage',topic:'Viewport reference',summary:'Mock',knowledge_points:[],terms:[],decisions:[],action_items:[],source_sentence_ids:['perf-2500']}] : [];
         await page.reload();
         await page.locator(`#sentence-perf-${count-1}`).waitFor({state:'attached'});
         const sample = await page.evaluate(async ({count, id}) => {
@@ -266,16 +270,90 @@ if (phase === 'after') {
             await new Promise(requestAnimationFrame);
             times.push(performance.now()-start);
           }
+          const mixed=[],longTasks=[];
+          const observer=PerformanceObserver.supportedEntryTypes.includes('longtask') ? new PerformanceObserver(entries=>{
+            for(const entry of entries.getEntries())if(longTasks.length<128)longTasks.push(entry.duration);
+          }) : null;
+          observer?.observe({entryTypes:['longtask']});
+          for(let rev=21;rev<=40;rev++){
+            const text=`Korean English 원문 revision ${rev}`,translated='新译文'.repeat(rev%5+1),start=performance.now();
+            const base={session_id:id,stream_id:'fixture-stream',sentence_id:'perf-tail',source_revision:rev,event_seq:rev,mode:'demo'};
+            window.auditSockets.at(-1).event({...base,type:'transcript.partial',event_id:`mixed-source-${rev}`,text,start_ms:count*1000});
+            window.auditSockets.at(-1).event({...base,type:'translation.partial',event_seq:0,event_id:`mixed-mt-${rev}`,
+              preview_source_text:text,preview_request_id:rev,translation:translated,preview_complete:false});
+            while(!document.getElementById('sentence-perf-tail')?.textContent.includes(translated)){
+              if(performance.now()-start>5000)throw Error('Missing mixed update');await new Promise(requestAnimationFrame);
+            }
+            await new Promise(requestAnimationFrame);mixed.push(performance.now()-start);
+          }
+          const scroll=[];let last=performance.now();
+          for(let frame=0;frame<30;frame++){
+            list.scrollTop=Math.max(0,list.scrollTop-90);await new Promise(requestAnimationFrame);
+            const now=performance.now();scroll.push(now-last);last=now;
+          }
+          observer?.disconnect();
           return {rows:count, list_dom_elements:list.querySelectorAll('*').length,
-                  partial_event_to_render_frame_ms:times,
+                  partial_event_to_render_frame_ms:times,source_and_translation_to_frame_ms:mixed,
+                  scroll_frame_interval_ms:scroll,long_task_durations_ms:observer ? longTasks : null,
                   js_heap_bytes:performance.memory?.usedJSHeapSize ?? null};
         }, {count,id:lesson.id});
-        assert.equal(await page.locator('.subtitle-segment').count(),count+1);
+        assert.equal(await page.locator('.subtitle-list').getAttribute('data-total-count'),String(count+1));
+        assert.ok(await page.locator('.subtitle-segment').count()<100,'only a bounded viewport is mounted');
         samples.push(sample);
+        if(count===5000) {
+          await page.locator('.subtitle-list').evaluate(el=>{el.scrollTop=0;el.dispatchEvent(new Event('scroll'));});
+          await page.locator('#sentence-perf-0').waitFor({state:'attached'});
+          const historyTop=await page.locator('.subtitle-list').evaluate(el=>el.scrollTop);
+          await page.evaluate(id=>window.auditSockets.at(-1).event({type:'transcript.partial',session_id:id,
+            stream_id:'fixture-stream',event_id:'history-tail',event_seq:100,sentence_id:'perf-tail',
+            source_revision:41,text:'History must not jump',start_ms:5000000,end_ms:5001000,mode:'demo'}),lesson.id);
+          await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+          assert.equal(await page.locator('.subtitle-list').evaluate(el=>el.scrollTop),historyTop);
+          await page.locator('.mobile-tabs button').nth(1).click();
+          await page.locator('.stage-panel .source-chips button').click();
+          await page.locator('#sentence-perf-2500.highlight-source').waitFor({state:'visible'});
+          await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+          const anchor=await page.locator('.subtitle-list').evaluate(el=>{
+            const top=el.getBoundingClientRect().top;
+            const node=[...el.querySelectorAll('.subtitle-segment')].find(n=>n.getBoundingClientRect().bottom>top);
+            return {id:node.id,y:node.getBoundingClientRect().top-top};
+          });
+          await page.getByRole('button',{name:'隐藏原文',exact:true}).click();
+          try { await page.waitForFunction(anchor=>{
+            const node=document.getElementById(anchor.id),list=document.querySelector('.subtitle-list');
+            return node && Math.abs(node.getBoundingClientRect().top-list.getBoundingClientRect().top-anchor.y)<2;
+          },anchor,{timeout:5000}); } catch(error) {
+            console.log('anchor failure',anchor,await page.locator('.subtitle-list').evaluate(el=>({top:el.scrollTop,
+              rows:[...el.querySelectorAll('.subtitle-segment')].map(n=>({id:n.id,y:n.getBoundingClientRect().top-el.getBoundingClientRect().top}))})));
+            await page.screenshot({path:resolve(output,'anchor-failure.png')});throw error;
+          }
+          await page.evaluate(id=>window.auditSockets.at(-1).event({type:'capture.gap',session_id:id,
+            stream_id:'fixture-stream',event_id:'viewport-gap',event_seq:101,incident_id:'viewport-gap',
+            start_ms:0,gap_kind:'asr_result_uncertain'}),lesson.id);
+          await page.waitForFunction(anchor=>{
+            const node=document.getElementById(anchor.id),list=document.querySelector('.subtitle-list');
+            return node && Math.abs(node.getBoundingClientRect().top-list.getBoundingClientRect().top-anchor.y)<2;
+          },anchor);
+          await page.locator('.translation-text').evaluateAll(nodes=>nodes.forEach(node=>node.style.fontSize='36px'));
+          await page.waitForFunction(anchor=>{
+            const node=document.getElementById(anchor.id),list=document.querySelector('.subtitle-list');
+            return node && Math.abs(node.getBoundingClientRect().top-list.getBoundingClientRect().top-anchor.y)<2;
+          },anchor);
+          await page.locator('.translation-text').evaluateAll(nodes=>nodes.forEach(node=>node.style.fontSize='24px'));
+          await page.getByRole('button',{name:'显示原文',exact:true}).click();
+          await page.getByRole('button',{name:'回到最新',exact:true}).click();
+          await page.waitForFunction(()=>{const el=document.querySelector('.subtitle-list');return el.scrollHeight-el.scrollTop-el.clientHeight<2;});
+          await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{window.copiedTranscript=text;}}}));
+          await page.getByRole('button',{name:'复制全部字幕',exact:true}).click();
+          const copied=await page.evaluate(()=>window.copiedTranscript);
+          assert.equal(copied.split('\n\n').length,5001,'clipboard uses all records, including unmounted history');
+          assert.ok(copied.includes('History must not jump'));
+          await page.screenshot({path:resolve(output,'virtual-transcript-5000.png')});
+        }
       }
       await writeFile(resolve(output,'long-transcript.json'),JSON.stringify(samples,null,2));
     } finally {
-      lesson.segments = original;
+      lesson.segments = original;lesson.stages=originalStages;
     }
   }
   // Restore a selected RTL target from a mock history snapshot without touching preference logic.

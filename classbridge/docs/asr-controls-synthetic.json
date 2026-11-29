@@ -1,0 +1,94 @@
+{
+  "synthetic_auto_800_far": {
+    "pcm_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "evaluation_parameters": {
+      "model_id": "qwen-audio-3.1-asr-flash-streaming",
+      "language_hints": [],
+      "max_sentence_silence": 800,
+      "acoustic_profile": "far",
+      "context_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "vocabulary_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "audio_processing_digest": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "synthetic_ko_en_800_far": {
+    "pcm_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "evaluation_parameters": {
+      "model_id": "qwen-audio-3.1-asr-flash-streaming",
+      "language_hints": [
+        "ko",
+        "en"
+      ],
+      "max_sentence_silence": 800,
+      "acoustic_profile": "far",
+      "context_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "vocabulary_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "audio_processing_digest": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "synthetic_ko_800_far": {
+    "pcm_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "evaluation_parameters": {
+      "model_id": "qwen-audio-3.1-asr-flash-streaming",
+      "language_hints": [
+        "ko"
+      ],
+      "max_sentence_silence": 800,
+      "acoustic_profile": "far",
+      "context_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "vocabulary_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "audio_processing_digest": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "synthetic_auto_500_far": {
+    "pcm_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "evaluation_parameters": {
+      "model_id": "qwen-audio-3.1-asr-flash-streaming",
+      "language_hints": [],
+      "max_sentence_silence": 500,
+      "acoustic_profile": "far",
+      "context_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "vocabulary_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "audio_processing_digest": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "synthetic_auto_1200_far": {
+    "pcm_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "evaluation_parameters": {
+      "model_id": "qwen-audio-3.1-asr-flash-streaming",
+      "language_hints": [],
+      "max_sentence_silence": 1200,
+      "acoustic_profile": "far",
+      "context_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "vocabulary_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "audio_processing_digest": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "synthetic_auto_800_near": {
+    "pcm_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "evaluation_parameters": {
+      "model_id": "qwen-audio-3.1-asr-flash-streaming",
+      "language_hints": [],
+      "max_sentence_silence": 800,
+      "acoustic_profile": "near",
+      "context_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "vocabulary_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "audio_processing_digest": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  "synthetic_confounded_example": {
+    "pcm_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "evaluation_parameters": {
+      "model_id": "qwen-audio-3.1-asr-flash-streaming",
+      "language_hints": [
+        "ko",
+        "en"
+      ],
+      "max_sentence_silence": 500,
+      "acoustic_profile": "far",
+      "context_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "vocabulary_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "audio_processing_digest": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  }
+}

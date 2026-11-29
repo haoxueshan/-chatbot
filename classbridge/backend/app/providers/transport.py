@@ -21,9 +21,17 @@ PCM_QUEUE_BYTES = 2000 * PCM_BYTES_PER_MS
 class CaptureTransportMetrics(dict):
     """Numeric metrics remain serializable; the observer is capture-local."""
 
-    def __init__(self, on_pcm_sent):
+    def __init__(self, on_pcm_sent, on_input_finished=None):
         super().__init__()
         self.on_pcm_sent = on_pcm_sent
+        self.on_input_finished = on_input_finished
+
+
+def record_input_finished(metrics):
+    """PCM iteration AND batching drained; provider final results may still follow."""
+    metrics['audio_input_finished'] = True
+    if isinstance(metrics, CaptureTransportMetrics) and metrics.on_input_finished:
+        metrics.on_input_finished()
 
 
 def record_pcm_sent(metrics, size, wait_ms):
@@ -35,7 +43,12 @@ def record_pcm_sent(metrics, size, wait_ms):
 
 
 class ASRResultQueue(asyncio.Queue):
-    """One provider task's bounded FIFO of adapter-normalized snapshots."""
+    """One provider task's bounded FIFO of adapter-normalized snapshots.
+
+    wait_p95_ms measures current snapshot residence since enqueue/tail replacement,
+    not time since the sentence's first hypothesis or provider inference latency.
+    blocked_ms is cumulative producer admission wait, separate from residence.
+    """
     def __init__(self,metrics,*,clock=monotonic):
         super().__init__(maxsize=64);self.metrics=metrics
         self._clock = clock

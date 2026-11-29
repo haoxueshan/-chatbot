@@ -192,6 +192,8 @@ async def execute_task(task_id):
             # even when a retry or an abandoned running task is replayed.
             cancel_retired_task(task);db.commit();return
         if not task or task.status not in ('pending','retry'):return
+        from app.services.audio_pressure import deferred_sessions
+        if task.kind in ('summarize','index_segment') and task.session_id in deferred_sessions():return
         if task.kind=='translate' and db.query(Translation).filter_by(segment_id=task.payload.get('segment_id'),
                 target_language=task.payload.get('target_language','zh-CN')).first():
             task.status='completed';task.result={**(task.result or {}),'skipped':'translation_already_saved'};task.error=None
@@ -278,6 +280,11 @@ def pending_task_ids(db):
     if cancel_retired_tasks(db):db.commit()
     current=now()
     query=db.query(ProcessingTask).filter(ProcessingTask.status.in_(['pending','retry']))
+    from app.services.audio_pressure import deferred_sessions
+    pressured=deferred_sessions()
+    if pressured:
+        query=query.filter(or_(ProcessingTask.kind.notin_(['summarize','index_segment']),
+            ProcessingTask.session_id.is_(None),ProcessingTask.session_id.notin_(pressured)))
     # Defer, never delete, optional work while a recording has substantial backlog.
     busy=select(ProcessingTask.session_id).join(Session,Session.id==ProcessingTask.session_id).where(
         Session.status.in_(['preparing','recording','processing']),

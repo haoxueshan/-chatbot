@@ -3,10 +3,27 @@ import asyncio
 import math
 import time
 import weakref
+import re
 from collections import deque
 from app.config import settings
 
 captures=weakref.WeakSet()
+
+
+def failure_snapshot(code, sample, *, provider=None, model_id=None, occurred_at=None):
+    """Bounded public evidence; never copy arbitrary exception/provider payloads."""
+    result = {'code': str(code)[:80], 'occurred_at': occurred_at}
+    for key in ('outstanding_audio_ms', 'server_queue_max_ms', 'frame_bytes',
+                'receive_bytes_per_second_5s', 'send_bytes_per_second_5s',
+                'backlog_growth_ms_per_second', 'asr_result_queue_size',
+                'event_loop_lag_p95_ms', 'archive_queue_ms'):
+        value = sample.get(key)
+        result[key] = value if type(value) in (int, float) and math.isfinite(value) else None
+    for key, value in (('provider', provider), ('model_id', model_id), ('limit_reason', sample.get('limit_reason'))):
+        result[key] = value if isinstance(value, str) and re.fullmatch(r'[\w.:-]{1,120}', value) else None
+    result['limit_reasons'] = [v for v in (sample.get('limit_reasons') or [])[:8]
+                               if isinstance(v, str) and re.fullmatch(r'[a-z_]{1,80}', v)]
+    return result
 
 
 def recognition_progress(metrics, stamp, *, started, last_audio, input_dbfs, backlog_ms, warning_seconds=20):
@@ -97,6 +114,7 @@ class AudioRateMonitor:
         return {
             'receive_bytes_per_second_1s': rate(1, 1),
             'receive_bytes_per_second_5s': receive5,
+            'accept_bytes_per_second_5s': accept5,
             'send_bytes_per_second_5s': send5,
             'send_bytes_per_second_10s': rate(10, 3),
             'backlog_growth_ms_per_second': growth,
@@ -113,9 +131,9 @@ class LoopHealth:
         self.samples.append(max(0,lag));self.peak=max(self.peak,lag)
     def snapshot(self):
         values=sorted(self.samples)
-        return {'event_loop_lag_ms':round(self.samples[-1],2) if values else 0,
-                'event_loop_lag_peak_ms':round(self.peak,2),
-                'event_loop_lag_p95_ms':round(values[min(len(values)-1,int(len(values)*.95))],2) if values else 0}
+        return {'event_loop_lag_ms':round(self.samples[-1],2) if values else None,
+                'event_loop_lag_peak_ms':round(self.peak,2) if values else None,
+                'event_loop_lag_p95_ms':round(values[min(len(values)-1,int(len(values)*.95))],2) if values else None}
     async def run(self):
         interval=settings.event_loop_lag_sample_ms/1000
         while True:

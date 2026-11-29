@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 import httpx
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus, InvalidMessage, ConnectionClosed
-from app.providers.transport import tls_context, ASRResultQueue, safe_provider_code, record_pcm_sent
+from app.providers.transport import tls_context, ASRResultQueue, safe_provider_code, record_pcm_sent, record_input_finished
 
 
 from app.providers.errors import ProviderError
@@ -271,6 +271,7 @@ class AliyunProvider:
                     except ValueError as exc:
                         raise ProviderError('format_error','PCM 音频帧格式无效。') from exc
                     finish_started=True
+                    record_input_finished(metrics)
                     phase='finish'
                     finish_started_at=time.monotonic()
                     finishing.set_result(None) # Recompute deadline even if finish-task send stalls.

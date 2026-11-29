@@ -136,9 +136,52 @@ export function applySourceEvent(
   return { ...state, sources: { ...state.sources, [key]: value } };
 }
 
+// Translation invalidation follows a source transition at the reducer boundary;
+// source handling itself retains sole ownership of the authoritative source map.
+function invalidatePreviews(state: TranscriptState, key: string): TranscriptState {
+  const source=state.sources[key];
+  if (!source) return state;
+  let translations = state.translations;
+  const translation = translations[key];
+  if (translation?.preview_source_text !== undefined) {
+    const invalidate = (t: TranslationSnapshot): TranslationSnapshot =>
+      t.preview_invalidated || previewCompatible(source.text, t.preview_source_text ?? "")
+        ? t : { ...t, preview_invalidated: true };
+    const current = invalidate(translation);
+    const fallback = translation.fallback_preview && invalidate(translation.fallback_preview);
+    if (current !== translation || fallback !== translation.fallback_preview)
+      translations = { ...translations, [key]: { ...current, fallback_preview: fallback,
+        visible_request_id: current.preview_invalidated ? undefined : translation.visible_request_id } };
+  }
+  return translations === state.translations ? state : { ...state, translations };
+}
+
 function previewCompatible(text: string, previous: string): boolean {
   const key = (value: string) => (value.endsWith(".") || value.endsWith("。")) && !value.endsWith("..") ? value.slice(0,-1) : value;
-  return text.startsWith(previous) || key(text) === key(previous);
+  if (key(text) === key(previous)) return true;
+  if (!previous || !text.startsWith(previous)) return false;
+  // Extending a Latin/Hangul word can change negation, terms or Korean endings.
+  // CJK stable prefixes do not require spaces between characters.
+  return !(/[\p{Script=Latin}\p{Script=Hangul}\p{N}]$/u.test(previous) &&
+    /^[\p{L}\p{N}]/u.test(text.slice(previous.length)));
+}
+
+export function isCompatiblePreview(s: SourceState, t: TranslationSnapshot,
+  context: { targetLanguage: TargetLanguage; activeStream?: string; closedStreams: string[] }): boolean {
+  if (identity(s) !== identity(t) || t.preview_invalidated || t.preview_source_text === undefined ||
+      t.source_revision > s.revision || (t.target_language ?? "zh-CN") !== context.targetLanguage ||
+      context.closedStreams.includes(s.stream_id) || (context.activeStream && context.activeStream !== s.stream_id)) return false;
+  if (s.status === "final") return t.preview_source_text === s.text &&
+    t.source_revision >= (s.text_revision ?? s.revision);
+  return s.status === "partial" && previewCompatible(s.text, t.preview_source_text) &&
+    (t.preview_source_text === s.text || (!!s.stable_preview?.trim() &&
+      previewCompatible(s.stable_preview.trim(), t.preview_source_text)) || t.preview_validated === true);
+}
+
+export function readablePreview(text: string, language: TargetLanguage): boolean {
+  const letters = text.match(/[\p{L}\p{N}]/gu) ?? [];
+  const minimum = language === "zh-CN" || language === "ko" || /[\p{Script=Han}\p{Script=Hangul}]/u.test(text) ? 2 : 3;
+  return letters.length >= minimum;
 }
 
 // Translation metadata can validate a source, never create or change one.
@@ -156,7 +199,15 @@ export function applyTranslationEvent(
   const preview = event.preview_source_text !== undefined;
   const failed = event.type === "processing.failed";
   if (source?.status === "retired") return state;
-  if (source && revision < source.revision) return state;
+  const sameRequest = old?.preview_request_id === event.preview_request_id && old?.preview_source_text === event.preview_source_text;
+  const candidate: TranslationSnapshot = {
+    sentence_id:event.sentence_id!,stream_id:event.stream_id!,target_language:state.targetLanguage,
+    source_revision:revision,revision:tr,text:event.translation ?? "",status:"partial",
+    preview_source_text:event.preview_source_text,
+    preview_validated:sameRequest && old?.preview_validated,
+    preview_invalidated:sameRequest && old?.preview_invalidated,
+  };
+  if (source && revision < source.revision && (!preview || !isCompatiblePreview(source,candidate,state))) return state;
   if (source?.status === "final" && preview &&
       (event.preview_source_text !== source.text || revision !== source.revision)) return state;
   if (
@@ -175,6 +226,10 @@ export function applyTranslationEvent(
     return state;
   if (preview && source && !previewCompatible(source.text,event.preview_source_text!))
     return state;
+  // A future version may be buffered invisibly; validate only its input here.
+  // The projection still requires that version to have actually arrived.
+  const inputCandidate = source ? {...candidate,source_revision:Math.min(revision,source.revision)} : candidate;
+  if (preview && source && !isCompatiblePreview(source,inputCandidate,state)) return state;
   if (old && revision < old.source_revision) return state;
   if (
     preview &&
@@ -228,6 +283,13 @@ export function applyTranslationEvent(
     error: failed ? event.message : undefined,
     latency: { ...(same ? old.latency : undefined), ...event.latency },
   };
+  if (preview && source) {
+    value.preview_validated = isCompatiblePreview(source,inputCandidate,state);
+    value.preview_invalidated = candidate.preview_invalidated || undefined;
+    if (!failed && (readablePreview(value.text,state.targetLanguage) ||
+        (sameRequest && old?.visible_request_id === value.preview_request_id)))
+      value.visible_request_id = value.preview_request_id;
+  }
   // Track the NEW request identity even while a compatible completed preview
   // remains on screen. Never turn a target-language common prefix into final.
   let fallback = old?.fallback_preview;
@@ -318,7 +380,7 @@ function applySegmentUpdated(
   state: TranscriptState,
   event: BridgeEvent,
 ): TranscriptState {
-  const next = applySourceEvent(state, event);
+  const next = invalidatePreviews(applySourceEvent(state, event),keyOf(event));
   if (
     event.text !== undefined &&
     next.sources[keyOf(event)]?.text !== event.text
@@ -371,7 +433,7 @@ export function applyEvent(
     case "transcript.partial":
     case "transcript.final":
     case "transcript.interrupted":
-      return applySourceEvent(next, event);
+      return invalidatePreviews(applySourceEvent(next, event),keyOf(event));
     case "translation.partial":
     case "translation.final":
       return applyTranslationEvent(next, event);
@@ -398,35 +460,26 @@ function visibleTranslation(
   if (!t || s.status === "interrupted") return undefined;
   if (t.preview_source_text !== undefined && !previewAllowed) return undefined;
   const fallback = t.fallback_preview;
-  if (fallback && previewAllowed && t.status === "partial" &&
-      matchesSource(s, t) && (s.status === "partial" || s.status === "final") &&
+  const compatible = (snapshot: TranslationSnapshot) => isCompatiblePreview(s,snapshot,{
+    targetLanguage:t.target_language ?? "zh-CN",closedStreams:previewAllowed ? [] : [s.stream_id]});
+  if (fallback && previewAllowed && t.status === "partial" && compatible(t) &&
       (t.preview_request_id ?? 0) > (fallback.preview_request_id ?? 0) &&
-      t.preview_source_text !== undefined &&
-      (t.preview_source_text === s.text ||
-       (s.status === "partial" && !!s.stable_preview?.trim() &&
-        t.preview_source_text === s.stable_preview.trim())) &&
-      /\p{L}[\s\S]*[\p{L}\p{N}]/u.test(t.text)) {
+      t.visible_request_id === t.preview_request_id) {
     // A readable replacement may be shorter than the completed preview.
     // Keep the fallback in state for failure; never splice the two outputs.
     return t;
   }
-  if (fallback && previewAllowed && fallback.source_revision <= s.revision &&
-      ((s.status === "partial" && previewCompatible(s.text,fallback.preview_source_text!)) ||
-       (s.status === "final" && fallback.preview_source_text === s.text &&
-        fallback.source_revision >= (s.text_revision ?? s.revision))))
+  if (fallback && previewAllowed && compatible(fallback))
     return t.status === "failed" ? { ...fallback, status: "failed", error: t.error } : fallback;
   if (t.preview_source_text !== undefined) {
+    if (t.preview_invalidated) return undefined;
     // ASR final confirms source, not MT completion. Keep only the exact input
     // of this source generation visible until its durable snapshot arrives.
     if (s.status === "final") return t.preview_source_text === s.text &&
       t.source_revision <= s.revision && t.source_revision >= (s.text_revision ?? s.revision) ? t : undefined;
     if (s.status !== "partial" || !previewCompatible(s.text,t.preview_source_text))
       return undefined;
-    return matchesSource(s, t) || (t.source_revision <= s.revision && t.source_revision >= (s.text_revision ?? s.revision)) ||
-      (t.preview_complete &&
-        t.source_revision < s.revision)
-      ? t
-      : undefined;
+    return compatible(t) ? t : undefined;
   }
   return matchesSource(s, t) ? t : undefined;
 }

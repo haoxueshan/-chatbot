@@ -44,6 +44,14 @@ def session_dict(db, row, detail=False):
       'event_seq':row.event_seq,'active_stream_id':row.active_stream_id,'captured_ms':captured_duration_ms(db,row.id),
       'audio_status':'available' if any(a.status=='ready' for a in audio) else ('recording' if any(a.status=='writing' for a in audio) else 'not_saved')}
     if detail:
+        recent=db.query(Event).filter(Event.session_id==row.id,Event.type.in_(['session.state','processing.failed'])).order_by(Event.event_seq.desc()).limit(30).all()
+        diagnostic_events=[e for e in recent if e.payload.get('diagnostics') and not e.payload.get('task_kind')]
+        current=next((e for e in diagnostic_events if not row.active_stream_id or e.payload.get('stream_id')==row.active_stream_id),None)
+        result['capture_diagnostic_event']=current.payload if current else None
+        history={}
+        for e in diagnostic_events:
+            history.setdefault(e.payload.get('stream_id'),{**e.payload,'diagnostic_saved_at':e.created_at.replace(tzinfo=timezone.utc).isoformat()})
+        result['capture_diagnostic_history']=list(history.values())[:10]
         owner=db.get(User,row.user_id)
         result['speaker_names']=(owner.settings or {}).get('speaker_maps',{}).get(row.id,{}) if owner else {}
         current_segments=latest_segments(db,row.id)

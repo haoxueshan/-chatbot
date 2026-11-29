@@ -8,7 +8,7 @@ from collections import deque
 from websockets.asyncio.client import connect as WebSocketConnect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 from app.providers.errors import ProviderError, classify_status
-from app.providers.transport import tls_context, ASRResultQueue, record_pcm_sent
+from app.providers.transport import tls_context, ASRResultQueue, record_pcm_sent, record_input_finished
 
 ENDPOINT='wss://stt-rt.soniox.com/transcribe-websocket'
 
@@ -186,6 +186,7 @@ class SonioxASRAdapter:
                             metrics['send_wait_ms']=int((time.monotonic()-stamp)*1000)
                             metrics['upstream_inflight_pcm_bytes']=0;metrics.pop('send_started_monotonic',None)
                         await asyncio.sleep(0)
+                    record_input_finished(metrics)
                     finish_at=time.monotonic();finishing.set_result(None)
                     await asyncio.wait_for(send(''),send_timeout) # Empty TEXT ends input, not empty bytes.
                 async def heartbeat():

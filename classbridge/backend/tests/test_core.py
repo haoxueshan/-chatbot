@@ -712,6 +712,12 @@ async def test_capture_health_reports_actual_audio_and_does_not_store_content(fa
         assert health.pop('buffer_state')=='NORMAL'
         assert health.pop('processing_state')=='NORMAL'
         assert health.pop('first_failure_code') is None
+        assert health.pop('pressure_state')=='NORMAL'
+        assert health.pop('pressure_reason')==['unknown']
+        assert health.pop('archive_state')=='DISABLED'
+        assert health.pop('finalization_active')==[]
+        assert health.pop('effective_language_hints')==[]
+        assert health.pop('effective_vad')==dict.fromkeys(('vad_model','max_sentence_silence','multi_threshold_mode_enabled','speech_noise_threshold'))
         assert all(v is None or isinstance(v,(int,float)) for v in health.values())
         capture.last_audio_at=None
         assert capture.diagnostics()['last_audio_age_ms'] is None

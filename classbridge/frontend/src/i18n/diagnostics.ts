@@ -1,4 +1,6 @@
+import { runtimeDiagnosticsZh, runtimeDiagnosticsEn, runtimeDiagnosticsKo } from "./diagnosticsRuntime";
 export const diagnosticsZh = {
+  ...runtimeDiagnosticsZh,
   "diagnostics.recognition_stall_suspected": "音频和心跳仍在传输，但长时间没有新原文。这是诊断提示，不能确认模型故障。",
   "diagnostics.incident.audio_missing": "采集缺口",
   "diagnostics.incident.storage_failed": "保存异常",
@@ -12,7 +14,7 @@ export const diagnosticsZh = {
   "diagnostics.incident.unknown": "采集事件",
   "diagnostics.incident.pending": "此时段处理状态待确认",
   "diagnostics.missing_audio": "服务器未持续收到麦克风音频，请检查设备和 VPN 连接。",
-  "diagnostics.network_buffering": "正在录音 · 网络波动，正在缓冲音频",
+  "diagnostics.network_buffering": "正在录音 · 音频传输延迟，正在缓冲音频；字幕可能暂时落后。",
   "diagnostics.forwarding_delay": "正在录音 · 音频转发稍有延迟",
   "diagnostics.processing_delay": "音频持续传输 · 翻译或知识处理暂时延迟",
   "diagnostics.forwarding_queue": "音频正在等待转发到识别服务，字幕可能延迟。",
@@ -41,6 +43,7 @@ export const diagnosticsZh = {
 } as const;
 type Locale = Record<keyof typeof diagnosticsZh, string>;
 export const diagnosticsEn: Locale = {
+  ...runtimeDiagnosticsEn,
   "diagnostics.recognition_stall_suspected": "Audio and heartbeats continue, but no new transcript has arrived for a while. This diagnostic does not confirm a model failure.",
   "diagnostics.incident.audio_missing": "Audio Gap",
   "diagnostics.incident.storage_failed": "Storage Error",
@@ -54,7 +57,7 @@ export const diagnosticsEn: Locale = {
   "diagnostics.incident.unknown": "Capture Event",
   "diagnostics.incident.pending": "Processing status for this interval is unconfirmed",
   "diagnostics.missing_audio": "The server is not receiving microphone audio continuously. Check your device and VPN connection.",
-  "diagnostics.network_buffering": "Recording · Network instability; buffering audio",
+  "diagnostics.network_buffering": "Recording · Audio forwarding delayed; buffering audio. Captions may lag.",
   "diagnostics.forwarding_delay": "Recording · Slight audio forwarding delay",
   "diagnostics.processing_delay": "Audio streaming · Translation or knowledge processing delayed",
   "diagnostics.forwarding_queue": "Audio is waiting to reach speech recognition. Captions may be delayed.",
@@ -82,6 +85,7 @@ export const diagnosticsEn: Locale = {
   "diagnostics.levelHint": "Level indicates sound intensity, not whether someone is speaking. Sent audio does not mean recognition is complete.",
 };
 export const diagnosticsKo: Locale = {
+  ...runtimeDiagnosticsKo,
   "diagnostics.recognition_stall_suspected": "오디오와 하트비트는 전송되지만 새 원문이 한동안 없습니다. 이 진단만으로 모델 오류를 확정할 수 없습니다.",
   "diagnostics.incident.audio_missing": "음성 수집 누락",
   "diagnostics.incident.storage_failed": "저장 오류",
@@ -95,7 +99,7 @@ export const diagnosticsKo: Locale = {
   "diagnostics.incident.unknown": "음성 수집 이벤트",
   "diagnostics.incident.pending": "이 구간의 처리 상태가 아직 확인되지 않았습니다",
   "diagnostics.missing_audio": "서버가 마이크 음성을 연속으로 수신하지 못하고 있습니다. 장치와 VPN 연결을 확인해 주세요.",
-  "diagnostics.network_buffering": "녹음 중 · 네트워크 불안정으로 오디오 버퍼링 중",
+  "diagnostics.network_buffering": "녹음 중 · 오디오 전송 지연으로 버퍼링 중이며 자막이 늦을 수 있습니다.",
   "diagnostics.forwarding_delay": "녹음 중 · 오디오 전달이 약간 지연되고 있습니다",
   "diagnostics.processing_delay": "오디오 전송 중 · 번역 또는 지식 처리가 지연되고 있습니다",
   "diagnostics.forwarding_queue": "음성 인식 서비스로 오디오를 전달하기 위해 대기 중입니다. 자막이 지연될 수 있습니다.",

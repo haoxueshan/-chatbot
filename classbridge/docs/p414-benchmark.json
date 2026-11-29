@@ -1,0 +1,532 @@
+{
+  "kind": "synthetic Mock, no real-time/cloud acceptance",
+  "audio": {
+    "5min": {
+      "equivalent_audio_seconds": 300,
+      "mode": "accelerated_virtual_clock_mock",
+      "admitted_pcm_bytes": 9600000,
+      "sent_pcm_bytes": 9600000,
+      "sha256": "ad973ea9cadd7aaf15bc6852385a4c6591cc3f19bf4079b1cd2f41c4b84d54fb",
+      "backlog_p95_ms": 100.0,
+      "backlog_peak_ms": 100.0,
+      "accounted_buffer_peak_bytes": 6400,
+      "task_peak": 2,
+      "pressure_transitions": [
+        [
+          0.0,
+          "NORMAL"
+        ]
+      ],
+      "optional_deferred_samples": 0,
+      "rejected_frames": 0,
+      "failures": [],
+      "drain_virtual_ms": 100.0,
+      "wall_seconds": 1.619,
+      "official_sources": null,
+      "translation_tasks": null,
+      "process_rss_start_bytes": 80244736,
+      "process_rss_peak_bytes": 80723968,
+      "process_rss_end_bytes": 80740352
+    },
+    "30min": {
+      "equivalent_audio_seconds": 1800,
+      "mode": "accelerated_virtual_clock_mock",
+      "admitted_pcm_bytes": 57600000,
+      "sent_pcm_bytes": 57600000,
+      "sha256": "ddedef75c4458ee5f6d053706b61ca6be57afe4cddd44a9aabd546b77d788041",
+      "backlog_p95_ms": 100.0,
+      "backlog_peak_ms": 100.0,
+      "accounted_buffer_peak_bytes": 6400,
+      "task_peak": 2,
+      "pressure_transitions": [
+        [
+          0.0,
+          "NORMAL"
+        ]
+      ],
+      "optional_deferred_samples": 0,
+      "rejected_frames": 0,
+      "failures": [],
+      "drain_virtual_ms": 100.0,
+      "wall_seconds": 5.246,
+      "official_sources": null,
+      "translation_tasks": null,
+      "process_rss_start_bytes": 80801792,
+      "process_rss_peak_bytes": 82583552,
+      "process_rss_end_bytes": 82583552
+    },
+    "60min": {
+      "equivalent_audio_seconds": 3600,
+      "mode": "accelerated_virtual_clock_mock",
+      "admitted_pcm_bytes": 115200000,
+      "sent_pcm_bytes": 115200000,
+      "sha256": "1b661802e059b9be5eff8ebf320f076929839cb2cb54b2d63e1108f1e38655ea",
+      "backlog_p95_ms": 100.0,
+      "backlog_peak_ms": 100.0,
+      "accounted_buffer_peak_bytes": 6400,
+      "task_peak": 2,
+      "pressure_transitions": [
+        [
+          0.0,
+          "NORMAL"
+        ]
+      ],
+      "optional_deferred_samples": 0,
+      "rejected_frames": 0,
+      "failures": [],
+      "drain_virtual_ms": 100.0,
+      "wall_seconds": 8.801,
+      "official_sources": null,
+      "translation_tasks": null,
+      "process_rss_start_bytes": 82591744,
+      "process_rss_peak_bytes": 84369408,
+      "process_rss_end_bytes": 84656128
+    },
+    "105min": {
+      "equivalent_audio_seconds": 6300,
+      "mode": "accelerated_virtual_clock_mock",
+      "admitted_pcm_bytes": 201600000,
+      "sent_pcm_bytes": 201600000,
+      "sha256": "60bbb997af2e7c4878d17cbfbf4ed8391e2e4bfecf0fd0ff602b71a3e46f3f94",
+      "backlog_p95_ms": 100.0,
+      "backlog_peak_ms": 100.0,
+      "accounted_buffer_peak_bytes": 6400,
+      "task_peak": 2,
+      "pressure_transitions": [
+        [
+          0.0,
+          "NORMAL"
+        ]
+      ],
+      "optional_deferred_samples": 0,
+      "rejected_frames": 0,
+      "failures": [],
+      "drain_virtual_ms": 100.0,
+      "wall_seconds": 14.593,
+      "official_sources": null,
+      "translation_tasks": null,
+      "process_rss_start_bytes": 83496960,
+      "process_rss_peak_bytes": 87035904,
+      "process_rss_end_bytes": 87048192
+    },
+    "pause_1s": {
+      "equivalent_audio_seconds": 60,
+      "mode": "accelerated_virtual_clock_mock",
+      "admitted_pcm_bytes": 1920000,
+      "sent_pcm_bytes": 1920000,
+      "sha256": "d7a91305b4e862a6ec42741c845bf62c37f5cb6b33e8bb8f84ac4eeffaa7e809",
+      "backlog_p95_ms": 100.0,
+      "backlog_peak_ms": 1100.0,
+      "accounted_buffer_peak_bytes": 70400,
+      "task_peak": 2,
+      "pressure_transitions": [
+        [
+          0.0,
+          "NORMAL"
+        ],
+        [
+          11.2,
+          "DEGRADED"
+        ],
+        [
+          14.4,
+          "BUFFERING"
+        ],
+        [
+          17.4,
+          "NORMAL"
+        ]
+      ],
+      "optional_deferred_samples": 0,
+      "rejected_frames": 0,
+      "failures": [],
+      "drain_virtual_ms": 20.0,
+      "wall_seconds": 0.121,
+      "official_sources": null,
+      "translation_tasks": null,
+      "process_rss_start_bytes": 85647360,
+      "process_rss_peak_bytes": 85647360,
+      "process_rss_end_bytes": 85647360
+    },
+    "pause_3s": {
+      "equivalent_audio_seconds": 60,
+      "mode": "accelerated_virtual_clock_mock",
+      "admitted_pcm_bytes": 1920000,
+      "sent_pcm_bytes": 1920000,
+      "sha256": "d7a91305b4e862a6ec42741c845bf62c37f5cb6b33e8bb8f84ac4eeffaa7e809",
+      "backlog_p95_ms": 700.0,
+      "backlog_peak_ms": 3100.0,
+      "accounted_buffer_peak_bytes": 198400,
+      "task_peak": 2,
+      "pressure_transitions": [
+        [
+          0.0,
+          "NORMAL"
+        ],
+        [
+          11.2,
+          "DEGRADED"
+        ],
+        [
+          16.9,
+          "BUFFERING"
+        ],
+        [
+          19.9,
+          "NORMAL"
+        ]
+      ],
+      "optional_deferred_samples": 0,
+      "rejected_frames": 0,
+      "failures": [],
+      "drain_virtual_ms": 20.0,
+      "wall_seconds": 0.119,
+      "official_sources": null,
+      "translation_tasks": null,
+      "process_rss_start_bytes": 85647360,
+      "process_rss_peak_bytes": 85647360,
+      "process_rss_end_bytes": 85647360
+    },
+    "pause_5s": {
+      "equivalent_audio_seconds": 60,
+      "mode": "accelerated_virtual_clock_mock",
+      "admitted_pcm_bytes": 1920000,
+      "sent_pcm_bytes": 1920000,
+      "sha256": "d7a91305b4e862a6ec42741c845bf62c37f5cb6b33e8bb8f84ac4eeffaa7e809",
+      "backlog_p95_ms": 2700.0,
+      "backlog_peak_ms": 5100.0,
+      "accounted_buffer_peak_bytes": 326400,
+      "task_peak": 2,
+      "pressure_transitions": [
+        [
+          0.0,
+          "NORMAL"
+        ],
+        [
+          11.2,
+          "DEGRADED"
+        ],
+        [
+          14.2,
+          "CRITICAL"
+        ],
+        [
+          19.1,
+          "DEGRADED"
+        ],
+        [
+          22.1,
+          "BUFFERING"
+        ],
+        [
+          25.1,
+          "NORMAL"
+        ]
+      ],
+      "optional_deferred_samples": 0,
+      "rejected_frames": 0,
+      "failures": [],
+      "drain_virtual_ms": 20.0,
+      "wall_seconds": 0.125,
+      "official_sources": null,
+      "translation_tasks": null,
+      "process_rss_start_bytes": 85647360,
+      "process_rss_peak_bytes": 85647360,
+      "process_rss_end_bytes": 85647360
+    },
+    "sustained_slow": {
+      "equivalent_audio_seconds": 60,
+      "mode": "accelerated_virtual_clock_mock",
+      "admitted_pcm_bytes": 761600,
+      "sent_pcm_bytes": 761600,
+      "sha256": "f4b4c71062aa9040b962115c06539987b1f366d05662f3e8b778c9a4696b8142",
+      "backlog_p95_ms": 7700.0,
+      "backlog_peak_ms": 8000.0,
+      "accounted_buffer_peak_bytes": 512000,
+      "task_peak": 2,
+      "pressure_transitions": [
+        [
+          0.0,
+          "NORMAL"
+        ],
+        [
+          4.1,
+          "BUFFERING"
+        ],
+        [
+          6.1,
+          "DEGRADED"
+        ],
+        [
+          18.6,
+          "CRITICAL"
+        ],
+        [
+          23.8,
+          "OVERFLOW"
+        ]
+      ],
+      "optional_deferred_samples": 0,
+      "rejected_frames": 1,
+      "failures": [
+        {
+          "code": "audio_backlog",
+          "limit_reasons": [
+            "audio_duration_limit"
+          ]
+        }
+      ],
+      "drain_virtual_ms": 11900.0,
+      "wall_seconds": 0.046,
+      "official_sources": null,
+      "translation_tasks": null,
+      "process_rss_start_bytes": 85647360,
+      "process_rss_peak_bytes": 85647360,
+      "process_rss_end_bytes": 85655552
+    },
+    "local_contention_guarded_False": {
+      "equivalent_audio_seconds": 60,
+      "mode": "accelerated_virtual_clock_mock",
+      "admitted_pcm_bytes": 761600,
+      "sent_pcm_bytes": 761600,
+      "sha256": "f4b4c71062aa9040b962115c06539987b1f366d05662f3e8b778c9a4696b8142",
+      "backlog_p95_ms": 7700.0,
+      "backlog_peak_ms": 8000.0,
+      "accounted_buffer_peak_bytes": 512000,
+      "task_peak": 2,
+      "pressure_transitions": [
+        [
+          0.0,
+          "NORMAL"
+        ],
+        [
+          4.1,
+          "BUFFERING"
+        ],
+        [
+          6.1,
+          "DEGRADED"
+        ],
+        [
+          18.6,
+          "CRITICAL"
+        ],
+        [
+          23.8,
+          "OVERFLOW"
+        ]
+      ],
+      "optional_deferred_samples": 0,
+      "rejected_frames": 1,
+      "failures": [
+        {
+          "code": "audio_backlog",
+          "limit_reasons": [
+            "audio_duration_limit"
+          ]
+        }
+      ],
+      "drain_virtual_ms": 11900.0,
+      "wall_seconds": 0.047,
+      "official_sources": null,
+      "translation_tasks": null,
+      "process_rss_start_bytes": 85663744,
+      "process_rss_peak_bytes": 85663744,
+      "process_rss_end_bytes": 85663744
+    },
+    "local_contention_guarded_True": {
+      "equivalent_audio_seconds": 60,
+      "mode": "accelerated_virtual_clock_mock",
+      "admitted_pcm_bytes": 1920000,
+      "sent_pcm_bytes": 1920000,
+      "sha256": "d7a91305b4e862a6ec42741c845bf62c37f5cb6b33e8bb8f84ac4eeffaa7e809",
+      "backlog_p95_ms": 1800.0,
+      "backlog_peak_ms": 2200.0,
+      "accounted_buffer_peak_bytes": 140800,
+      "task_peak": 2,
+      "pressure_transitions": [
+        [
+          0.0,
+          "NORMAL"
+        ],
+        [
+          4.1,
+          "BUFFERING"
+        ],
+        [
+          6.1,
+          "DEGRADED"
+        ],
+        [
+          12.1,
+          "BUFFERING"
+        ],
+        [
+          15.1,
+          "NORMAL"
+        ],
+        [
+          18.1,
+          "DEGRADED"
+        ],
+        [
+          25.6,
+          "BUFFERING"
+        ],
+        [
+          28.7,
+          "NORMAL"
+        ],
+        [
+          30.8,
+          "DEGRADED"
+        ],
+        [
+          36.5,
+          "BUFFERING"
+        ],
+        [
+          39.5,
+          "NORMAL"
+        ]
+      ],
+      "optional_deferred_samples": 303,
+      "rejected_frames": 0,
+      "failures": [],
+      "drain_virtual_ms": 80.0,
+      "wall_seconds": 0.115,
+      "official_sources": null,
+      "translation_tasks": null,
+      "process_rss_start_bytes": 85663744,
+      "process_rss_peak_bytes": 85663744,
+      "process_rss_end_bytes": 85663744
+    }
+  },
+  "database": [
+    {
+      "scenario": "normal",
+      "sessions": 1,
+      "wall_ms": 353.56,
+      "sql_select_count": 206,
+      "sql_statement_p95_ms": 0.095,
+      "connection_checkout_p95_ms": 0.107,
+      "executor_dispatch_p95_ms": 0.197,
+      "commit_p95_ms": 2.354,
+      "result_queue_peak": 8,
+      "result_queue_blocked_ms": 0.0,
+      "result_queue_wait_p95_ms": 12.796400114893913,
+      "consumer_processing_p95_ms": 7.371,
+      "partials_received": 120,
+      "partials_consumed": 120,
+      "partials_coalesced": 0,
+      "finals_received": 12,
+      "finals_committed": 12,
+      "backlog_peak_ms": 0.0,
+      "result_created_to_consume_complete_p95_ms": 14.325,
+      "formal_sources": 12,
+      "durable_tasks": 24,
+      "paid_calls": 0,
+      "note": "Coupled mock sender/ASR-result producer; background worker fixture writes SQL only."
+    },
+    {
+      "scenario": "slow_database",
+      "sessions": 1,
+      "wall_ms": 4025.42,
+      "sql_select_count": 183,
+      "sql_statement_p95_ms": 21.076,
+      "connection_checkout_p95_ms": 0.119,
+      "executor_dispatch_p95_ms": 0.123,
+      "commit_p95_ms": 2.698,
+      "result_queue_peak": 64,
+      "result_queue_blocked_ms": 287.26,
+      "result_queue_wait_p95_ms": 2319.2358002997935,
+      "consumer_processing_p95_ms": 152.922,
+      "partials_received": 120,
+      "partials_consumed": 97,
+      "partials_coalesced": 23,
+      "finals_received": 12,
+      "finals_committed": 12,
+      "backlog_peak_ms": 140.0,
+      "result_created_to_consume_complete_p95_ms": 2340.397,
+      "formal_sources": 12,
+      "durable_tasks": 24,
+      "paid_calls": 0,
+      "note": "Coupled mock sender/ASR-result producer; background worker fixture writes SQL only."
+    },
+    {
+      "scenario": "sqlite_write_contention",
+      "sessions": 1,
+      "wall_ms": 830.68,
+      "sql_select_count": 206,
+      "sql_statement_p95_ms": 14.809,
+      "connection_checkout_p95_ms": 0.11,
+      "executor_dispatch_p95_ms": 0.18,
+      "commit_p95_ms": 2.011,
+      "result_queue_peak": 38,
+      "result_queue_blocked_ms": 0.0,
+      "result_queue_wait_p95_ms": 192.60280020534992,
+      "consumer_processing_p95_ms": 49.566,
+      "partials_received": 120,
+      "partials_consumed": 120,
+      "partials_coalesced": 0,
+      "finals_received": 12,
+      "finals_committed": 12,
+      "backlog_peak_ms": 0.0,
+      "result_created_to_consume_complete_p95_ms": 198.194,
+      "formal_sources": 12,
+      "durable_tasks": 24,
+      "paid_calls": 0,
+      "note": "Coupled mock sender/ASR-result producer; background worker fixture writes SQL only."
+    },
+    {
+      "scenario": "dual_sessions",
+      "sessions": 2,
+      "wall_ms": 499.19,
+      "sql_select_count": 410,
+      "sql_statement_p95_ms": 1.207,
+      "connection_checkout_p95_ms": 0.096,
+      "executor_dispatch_p95_ms": 1.206,
+      "commit_p95_ms": 2.839,
+      "result_queue_peak": 60,
+      "result_queue_blocked_ms": 0.0,
+      "result_queue_wait_p95_ms": 192.60840024799109,
+      "consumer_processing_p95_ms": 14.957,
+      "partials_received": 240,
+      "partials_consumed": 240,
+      "partials_coalesced": 0,
+      "finals_received": 24,
+      "finals_committed": 24,
+      "backlog_peak_ms": 0.0,
+      "result_created_to_consume_complete_p95_ms": 194.228,
+      "formal_sources": 24,
+      "durable_tasks": 48,
+      "paid_calls": 0,
+      "note": "Coupled mock sender/ASR-result producer; background worker fixture writes SQL only."
+    },
+    {
+      "scenario": "background_worker",
+      "sessions": 1,
+      "wall_ms": 388.68,
+      "sql_select_count": 206,
+      "sql_statement_p95_ms": 11.545,
+      "connection_checkout_p95_ms": 0.102,
+      "executor_dispatch_p95_ms": 0.273,
+      "commit_p95_ms": 2.004,
+      "result_queue_peak": 18,
+      "result_queue_blocked_ms": 0.0,
+      "result_queue_wait_p95_ms": 51.28209991380572,
+      "consumer_processing_p95_ms": 19.345,
+      "partials_received": 120,
+      "partials_consumed": 120,
+      "partials_coalesced": 0,
+      "finals_received": 12,
+      "finals_committed": 12,
+      "backlog_peak_ms": 0.0,
+      "result_created_to_consume_complete_p95_ms": 52.554,
+      "formal_sources": 12,
+      "durable_tasks": 24,
+      "paid_calls": 0,
+      "note": "Coupled mock sender/ASR-result producer; background worker fixture writes SQL only."
+    }
+  ]
+}

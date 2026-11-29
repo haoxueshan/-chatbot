@@ -1,0 +1,284 @@
+{
+  "kind": "virtual Mock scheduler comparison; production defaults unchanged",
+  "runs": [
+    {
+      "variant": "A",
+      "sessions": 1,
+      "settings": {
+        "stable": 0.25,
+        "interval": 0.5,
+        "maxwait": 2.4,
+        "concurrency": 1,
+        "calls_per_minute": 40
+      },
+      "requests": 45,
+      "per_session_requests": [
+        45
+      ],
+      "duplicate_requests": 0,
+      "cancelled_before_cleanup": 0,
+      "estimated_input_characters": 2485,
+      "source_start_to_candidate": {
+        "samples": 10,
+        "p50_ms": 1200.0,
+        "p95_ms": 1200.0
+      },
+      "candidate_to_request": {
+        "samples": 45,
+        "p50_ms": 250.0,
+        "p95_ms": 15410.0
+      },
+      "budget_admission_wait": {
+        "samples": 45,
+        "p50_ms": 0.0,
+        "p95_ms": 700.0
+      },
+      "model_first_token": {
+        "samples": 45,
+        "p50_ms": 450.0,
+        "p95_ms": 450.0
+      },
+      "candidate_to_first_event": {
+        "samples": 45,
+        "p50_ms": 700.0,
+        "p95_ms": 15860.0
+      },
+      "first_visible_translation": null,
+      "continuous_visible_lag": null,
+      "note": "Candidate first observed by actual candidate(); event latency includes queue+budget+Mock model. No frontend or cloud timing."
+    },
+    {
+      "variant": "B",
+      "sessions": 1,
+      "settings": {
+        "stable": 0.25,
+        "interval": 0.4,
+        "maxwait": 1.5,
+        "concurrency": 1,
+        "calls_per_minute": 40
+      },
+      "requests": 45,
+      "per_session_requests": [
+        45
+      ],
+      "duplicate_requests": 0,
+      "cancelled_before_cleanup": 0,
+      "estimated_input_characters": 2485,
+      "source_start_to_candidate": {
+        "samples": 10,
+        "p50_ms": 1200.0,
+        "p95_ms": 1200.0
+      },
+      "candidate_to_request": {
+        "samples": 45,
+        "p50_ms": 250.0,
+        "p95_ms": 15410.0
+      },
+      "budget_admission_wait": {
+        "samples": 45,
+        "p50_ms": 0.0,
+        "p95_ms": 700.0
+      },
+      "model_first_token": {
+        "samples": 45,
+        "p50_ms": 450.0,
+        "p95_ms": 450.0
+      },
+      "candidate_to_first_event": {
+        "samples": 45,
+        "p50_ms": 700.0,
+        "p95_ms": 15860.0
+      },
+      "first_visible_translation": null,
+      "continuous_visible_lag": null,
+      "note": "Candidate first observed by actual candidate(); event latency includes queue+budget+Mock model. No frontend or cloud timing."
+    },
+    {
+      "variant": "C",
+      "sessions": 1,
+      "settings": {
+        "stable": 0.2,
+        "interval": 0.4,
+        "maxwait": 1.2,
+        "concurrency": 2,
+        "calls_per_minute": 60
+      },
+      "requests": 63,
+      "per_session_requests": [
+        63
+      ],
+      "duplicate_requests": 0,
+      "cancelled_before_cleanup": 0,
+      "estimated_input_characters": 3348,
+      "source_start_to_candidate": {
+        "samples": 10,
+        "p50_ms": 1200.0,
+        "p95_ms": 1200.0
+      },
+      "candidate_to_request": {
+        "samples": 63,
+        "p50_ms": 240.0,
+        "p95_ms": 650.0
+      },
+      "budget_admission_wait": {
+        "samples": 63,
+        "p50_ms": 0.0,
+        "p95_ms": 0.0
+      },
+      "model_first_token": {
+        "samples": 63,
+        "p50_ms": 450.0,
+        "p95_ms": 450.0
+      },
+      "candidate_to_first_event": {
+        "samples": 63,
+        "p50_ms": 690.0,
+        "p95_ms": 1100.0
+      },
+      "first_visible_translation": null,
+      "continuous_visible_lag": null,
+      "note": "Candidate first observed by actual candidate(); event latency includes queue+budget+Mock model. No frontend or cloud timing."
+    },
+    {
+      "variant": "A",
+      "sessions": 2,
+      "settings": {
+        "stable": 0.25,
+        "interval": 0.5,
+        "maxwait": 2.4,
+        "concurrency": 1,
+        "calls_per_minute": 40
+      },
+      "requests": 50,
+      "per_session_requests": [
+        26,
+        24
+      ],
+      "duplicate_requests": 0,
+      "cancelled_before_cleanup": 0,
+      "estimated_input_characters": 3045,
+      "source_start_to_candidate": {
+        "samples": 20,
+        "p50_ms": 1200.0,
+        "p95_ms": 1200.0
+      },
+      "candidate_to_request": {
+        "samples": 50,
+        "p50_ms": 340.0,
+        "p95_ms": 22140.0
+      },
+      "budget_admission_wait": {
+        "samples": 50,
+        "p50_ms": 720.0,
+        "p95_ms": 1420.0
+      },
+      "model_first_token": {
+        "samples": 50,
+        "p50_ms": 450.0,
+        "p95_ms": 450.0
+      },
+      "candidate_to_first_event": {
+        "samples": 50,
+        "p50_ms": 790.0,
+        "p95_ms": 22590.0
+      },
+      "first_visible_translation": null,
+      "continuous_visible_lag": null,
+      "note": "Candidate first observed by actual candidate(); event latency includes queue+budget+Mock model. No frontend or cloud timing."
+    },
+    {
+      "variant": "B",
+      "sessions": 2,
+      "settings": {
+        "stable": 0.25,
+        "interval": 0.4,
+        "maxwait": 1.5,
+        "concurrency": 1,
+        "calls_per_minute": 40
+      },
+      "requests": 50,
+      "per_session_requests": [
+        26,
+        24
+      ],
+      "duplicate_requests": 0,
+      "cancelled_before_cleanup": 0,
+      "estimated_input_characters": 3118,
+      "source_start_to_candidate": {
+        "samples": 20,
+        "p50_ms": 1200.0,
+        "p95_ms": 1200.0
+      },
+      "candidate_to_request": {
+        "samples": 50,
+        "p50_ms": 330.0,
+        "p95_ms": 22140.0
+      },
+      "budget_admission_wait": {
+        "samples": 50,
+        "p50_ms": 720.0,
+        "p95_ms": 1420.0
+      },
+      "model_first_token": {
+        "samples": 50,
+        "p50_ms": 450.0,
+        "p95_ms": 450.0
+      },
+      "candidate_to_first_event": {
+        "samples": 50,
+        "p50_ms": 780.0,
+        "p95_ms": 22590.0
+      },
+      "first_visible_translation": null,
+      "continuous_visible_lag": null,
+      "note": "Candidate first observed by actual candidate(); event latency includes queue+budget+Mock model. No frontend or cloud timing."
+    },
+    {
+      "variant": "C",
+      "sessions": 2,
+      "settings": {
+        "stable": 0.2,
+        "interval": 0.4,
+        "maxwait": 1.2,
+        "concurrency": 2,
+        "calls_per_minute": 60
+      },
+      "requests": 70,
+      "per_session_requests": [
+        35,
+        35
+      ],
+      "duplicate_requests": 0,
+      "cancelled_before_cleanup": 0,
+      "estimated_input_characters": 3994,
+      "source_start_to_candidate": {
+        "samples": 20,
+        "p50_ms": 1200.0,
+        "p95_ms": 1200.0
+      },
+      "candidate_to_request": {
+        "samples": 70,
+        "p50_ms": 250.0,
+        "p95_ms": 20800.0
+      },
+      "budget_admission_wait": {
+        "samples": 70,
+        "p50_ms": 0.0,
+        "p95_ms": 790.0
+      },
+      "model_first_token": {
+        "samples": 70,
+        "p50_ms": 450.0,
+        "p95_ms": 450.0
+      },
+      "candidate_to_first_event": {
+        "samples": 70,
+        "p50_ms": 700.0,
+        "p95_ms": 21250.0
+      },
+      "first_visible_translation": null,
+      "continuous_visible_lag": null,
+      "note": "Candidate first observed by actual candidate(); event latency includes queue+budget+Mock model. No frontend or cloud timing."
+    }
+  ]
+}

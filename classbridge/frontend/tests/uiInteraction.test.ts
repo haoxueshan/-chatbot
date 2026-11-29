@@ -43,6 +43,58 @@ const { default: App } = await import("../src/App.tsx");
 const { FolderNavigation, FolderManager } = await import("../src/components/SessionFolders.tsx");
 const h = React.createElement;
 
+test("finalization health remains visible, retains the last model and rejects old-stream health", async () => {
+  const { AudioCapture } = await import("../src/lib/audio.ts");
+  const originalStart=AudioCapture.prototype.start, originalStop=AudioCapture.prototype.stop;
+  AudioCapture.prototype.start=async function () {};
+  AudioCapture.prototype.stop=function () {};
+  try {
+    const view=await mount(h(SessionView,{session:other,preferences,onActivity(){},refresh(){},back(){},notify(){},openSession(){},deleted(){}}));
+    const socket=Socket.instances.at(-1)!;
+    await act(async()=>socket.open());await click("继续录音");
+    const request=socket.sent.find(e=>e.type==="start").request_id;
+    await act(async()=>socket.event({type:"session.state",session_id:other.id,stream_id:"capture-one",request_id:request,
+      event_seq:1,state:"recording",ready:true,asr_provider:"aliyun",asr_model:"qwen-audio-3.1-asr-flash-streaming",asr_effective_language_hints:["ko","en"]}));
+    await click("停止录音");
+    const diagnostics={received_audio_ms:1000,sent_audio_ms:900,queued_audio_ms:20,outstanding_audio_ms:100,
+      server_queue_max_ms:8000,last_audio_age_ms:20,last_transcript_age_ms:20,input_dbfs:-25,transcript_events:1,
+      finalization_phase:"ARCHIVE_COMMIT",archive_state:"COMMITTING",asr_state:"DRAINING",asr_model:"qwen-audio-3.1-asr-flash-streaming"};
+    await act(async()=>socket.event({type:"capture.health",session_id:other.id,stream_id:"capture-one",request_id:request,event_seq:0,diagnostics}));
+    assert.equal(button("正在保存录音文件").disabled,true);
+    assert.ok(view.container.textContent?.includes("旧录音仍在收尾"));
+    await act(async()=>socket.event({type:"session.state",session_id:other.id,stream_id:"capture-one",request_id:request,event_seq:2,
+      state:"stopped",captured_ms:1000,diagnostics:{...diagnostics,finalization_phase:"DONE",archive_state:"SAVED",capture_state:"STOPPED"}}));
+    assert.equal(button("继续录音").disabled,false);
+    assert.ok(view.container.textContent?.includes("录音文件已确认保存"));
+    assert.ok(view.container.textContent?.includes("qwen-audio-3.1-asr-flash-streaming"));
+    await click("继续录音");
+    await act(async()=>socket.event({type:"capture.health",session_id:other.id,stream_id:"capture-one",request_id:request,event_seq:0,
+      diagnostics:{...diagnostics,first_failure_code:"old-failure"}}));
+    assert.ok(!view.container.textContent?.includes("old-failure"));
+    await view.render(null);
+  } finally {AudioCapture.prototype.start=originalStart;AudioCapture.prototype.stop=originalStop;}
+});
+
+test("diagnostics clipboard failure exposes only the explicit manual-copy whitelist",async()=>{
+  const { CaptureDiagnostics }=await import("../src/components/CaptureDiagnostics.tsx");
+  const descriptor=Object.getOwnPropertyDescriptor(navigator,"clipboard");
+  Object.defineProperty(navigator,"clipboard",{configurable:true,value:{writeText:async()=>{throw Error("unavailable");}}});
+  try {
+    const health={received_audio_ms:1,sent_audio_ms:1,queued_audio_ms:0,last_audio_age_ms:0,
+      last_transcript_age_ms:0,input_dbfs:-20,transcript_events:1,Authorization:"secret",text:"private speech"};
+    const view=await mount(h(CaptureDiagnostics,{health,observedAt:null,browserBufferMs:0}));
+    await click("复制脱敏诊断");
+    const textarea=view.container.querySelector("textarea")!;
+    assert.ok(textarea.readOnly && textarea.value.includes('"diagnostic_schema": 1'));
+    assert.ok(!textarea.value.includes("secret") && !textarea.value.includes("private speech"));
+    assert.ok(view.container.textContent?.includes("剪贴板不可用"));
+    await view.render(null);
+  } finally {
+    if(descriptor)Object.defineProperty(navigator,"clipboard",descriptor);
+    else Reflect.deleteProperty(navigator,"clipboard");
+  }
+});
+
 test("folder navigation selects filters and respects disabled state", async () => {
   const selected: string[] = [];
   const props = {
@@ -910,7 +962,7 @@ test("UI language switches preserve the active capture and socket", async () => 
     }));
     const socket = Socket.instances.at(-1)!;
     await act(async () => socket.open());
-    await click("开始录音");
+    await click("继续录音");
     const request = socket.sent.find(e => e.type === "start");
     await act(async () => socket.event({ type: "session.state", session_id: other.id, stream_id: "locale-stream", request_id: request.request_id, event_seq: 1, state: "recording", ready: true }));
     for (const language of ["en", "ko", "zh-CN"]) {
@@ -949,7 +1001,7 @@ test("responsive presentation and tools keep one real-mode capture until explici
     const view = await mount(h(SessionView, props));
     const socket = Socket.instances.at(-1)!;
     await act(async () => socket.open());
-    await click("开始录音");
+    await click("继续录音");
     const request = socket.sent.find(e=>e.type === "start");
     await act(async () => socket.event({type:"session.state",session_id:other.id,stream_id:"responsive-stream",request_id:request.request_id,event_seq:1,state:"recording",ready:true}));
     assert.equal(starts,1);

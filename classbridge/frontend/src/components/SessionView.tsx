@@ -29,8 +29,12 @@ import {
 import { formatTime, post, request } from "../lib/api";
 import { formatDate } from "../i18n";
 import { useLive } from "../lib/useLive";
+import { useTranscriptViewport } from "../lib/useTranscriptViewport";
+import { TranscriptViewportRow } from "./TranscriptViewportRow";
 import { buildTimeline, incidentCode } from "../lib/timeline";
-import { recognitionStatusCode } from "../lib/captureHealth";
+import { CaptureStatus } from "./CaptureStatus";
+import { CaptureDiagnostics } from "./CaptureDiagnostics";
+import { finalizationLabel } from "../lib/captureLifecycle";
 import type { Citation, Preferences, Session, Stage } from "../lib/types";
 import { Chat } from "./Chat";
 import { TranscriptSegment } from "./TranscriptSegment";
@@ -210,6 +214,7 @@ export function SessionView({
   });
   const [microphones, setMicrophones] = useState<{ deviceId: string; label: string }[]>([]);
   const [deviceError,setDeviceError]=useState<"" | "sessionDetails.devicesUnsupported" | "sessionDetails.devicesFailed">("");
+  const [manualTranscript,setManualTranscript]=useState<string | null>(null);
   const [modelBusy,setModelBusy]=useState(false),[selectedModel,setSelectedModel]=useState(session.asr_profile_id || "");
   useEffect(()=>setSelectedModel(session.asr_profile_id || ""),[session.id,session.asr_profile_id]);
   const deviceGeneration=useRef(0);
@@ -261,13 +266,15 @@ export function SessionView({
   const refreshFollowTarget = useRef<(() => void) | null>(null);
   const followingRef = useRef(following);
   followingRef.current = following;
+  const viewport = useTranscriptViewport(timeline,list,followingRef,
+    `${session.id}:${showOriginal}:${preferences.subtitle_size}:${language}:${focus}:${sidebar}`);
   useEffect(() => {
     onActivity(live.active || live.settling);
     return () => onActivity(false);
   }, [live.active, live.settling, onActivity]);
   useEffect(() => {
     const el = list.current;
-    if (!following || !el) return;
+    if (viewport.enabled || !following || !el) return;
     let frame: number | undefined;
     const schedule = () => {
       if (frame !== undefined) return;
@@ -297,7 +304,7 @@ export function SessionView({
       observer?.disconnect();
       if (frame !== undefined) window.cancelAnimationFrame(frame);
     };
-  }, [following, tab, session.id]);
+  }, [following, tab, session.id, viewport.enabled]);
   useEffect(() => {
     refreshFollowTarget.current?.();
   }, [timeline, showOriginal]);
@@ -307,10 +314,12 @@ export function SessionView({
   }, [refresh]);
   const jump = (sentenceId: string) => {
     setTab("subtitles");
-    setFollowing(false);
+    setFollowing(false);followingRef.current=false;
+    const index=timeline.findIndex(item=>item.kind==="segment" && item.segment.sentence_id===sentenceId);
+    if(index>=0)viewport.scrollToIndex(index);
     setTimeout(() => {
       const target = document.getElementById(`sentence-${sentenceId}`);
-      target?.scrollIntoView({ behavior: "smooth", block: "center" });
+      if(!viewport.enabled)target?.scrollIntoView({ behavior: "auto", block: "center" });
       target?.classList.add("highlight-source");
       setTimeout(() => target?.classList.remove("highlight-source"), 5000);
     }, 80);
@@ -774,31 +783,19 @@ export function SessionView({
           {t("capture.preparing")}
         </div>
       )}
-      {!live.preparing && live.health && (
-        <details className="info-box capture-health">
-          <summary role="status">{!live.active ? `${t("diagnostics.stopped")}${live.health.first_failure_code ? ` · ${live.health.first_failure_code}` : ""}` : live.browserBufferWarning ? t("diagnostics.browserDelay") : t(`diagnostics.${recognitionStatusCode(live.health)}`, { seconds: Math.floor(live.health.last_transcript_age_ms / 1000) })}</summary>
-          <p className="tiny muted">
-            {t("diagnostics.received")} {(live.health.received_audio_ms / 1000).toFixed(1)} s ·
-            {t("diagnostics.sent")} {(live.health.sent_audio_ms / 1000).toFixed(1)} s ·
-            {t("diagnostics.queued")} {live.health.queued_audio_ms} ms ·
-            {t("diagnostics.level")} {live.health.input_dbfs} dBFS
-          </p>
-          <p className="tiny muted">
-            {live.effectiveASR?.provider} / {live.effectiveASR?.model} ·
-            {t("diagnostics.capture")} {live.health.capture_state || "CAPTURING"} · {t("diagnostics.recognition")} {live.health.asr_state || "STREAMING"} ·
-            {t("diagnostics.browserBuffer")} {Math.round(live.browserBufferMs)} ms ·
-            {t("diagnostics.batch")} {(live.health.batch_pending_pcm_bytes || 0)/32} ms ·
-            {t("diagnostics.inflight")} {(live.health.upstream_inflight_pcm_bytes || 0)/32} ms ·
-            {t("diagnostics.sendWait")} {live.health.current_send_wait_ms || 0} ms ·
-            {t("diagnostics.archive")} {((live.health.archive_written_pcm_bytes || 0)/32000).toFixed(1)} s ({t("diagnostics.archiveHint")}) ·
-            {t("diagnostics.resultQueue")} {live.health.asr_result_queue_size || 0} ·
-            {t("diagnostics.eventLoop")} {live.health.event_loop_lag_ms || 0} ms ·
-            {t("diagnostics.tasks")} {live.health.pending_processing_tasks || 0} ·
-            {t("diagnostics.recoveryDisabled")}
-          </p>
-          <p className="tiny muted">{t("diagnostics.levelHint")}</p>
-        </details>
-      )}
+      {!live.preparing && live.health && <CaptureStatus health={live.health}
+        observedAt={live.healthObservedAt} active={live.active} settling={live.settling} flushing={live.flushing}
+        browserBufferMs={live.browserBufferMs} connected={live.connection === "connected"}
+        browserBufferWarning={live.browserBufferWarning}
+        translationDelayed={live.segments.some(s=>s.translation_status === "failed")}/>}
+      {!!session.capture_diagnostic_history?.length && <details className="info-box capture-health">
+        <summary>{t("diagnostics.history")}</summary>
+        {session.capture_diagnostic_history.slice(0,10).map(item=>item.diagnostics && <details key={item.event_id}>
+          <summary>{item.diagnostic_saved_at} · {item.diagnostics.asr_model ?? t("diagnostics.unknown")}</summary>
+          <CaptureDiagnostics health={item.diagnostics} observedAt={null} browserBufferMs={null}/>
+        </details>)}
+      </details>}
+
       {live.notice && (
         <div className="session-notice" role="alert">
           <span>{live.notice}</span>
@@ -839,6 +836,11 @@ export function SessionView({
               <AudioMark />
               {t("transcript.title")}<span>{t("transcript.count", { count: live.segments.length })}</span>
             </h2>
+            <button className="text-button" disabled={!live.segments.length} onClick={async()=>{
+              const text=live.segments.map(s=>`${formatTime(s.start_ms)} · ${t(s.source_status === "interrupted" ? "transcript.uncertain" : s.source_final ? "transcript.final" : "transcript.partial")}\n${s.text}\n${s.translation || ""}${s.translation && !s.translation_final ? ` (${t("translation.revisable")})` : ""}`).join("\n\n");
+              try { await navigator.clipboard.writeText(text);notify(t("transcript.copied")); }
+              catch { setManualTranscript(text); }
+            }}>{t("transcript.copyAll")}</button>
             <button
               className="text-button"
               aria-label={showOriginal ? t("transcript.hide") : t("transcript.show")}
@@ -849,16 +851,20 @@ export function SessionView({
             </button>
           </div>
           <div
-            className="subtitle-list"
+            className={`subtitle-list${viewport.enabled ? " is-virtualized" : ""}`}
             role="region"
             aria-label={t("transcript.region")}
             tabIndex={0}
             ref={list}
+            data-total-count={timeline.length}
+            data-virtualized={viewport.enabled}
             onScroll={() => {
               const el = list.current;
               if (el) {
+                if(viewport.enabled && viewport.programmaticScroll()){viewport.onScroll();return;}
                 followingRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
                 setFollowing(followingRef.current);
+                viewport.onScroll();
               }
             }}
           >
@@ -886,15 +892,18 @@ export function SessionView({
                 </div>
               </div>
             )}
-            {timeline.map((item) => {
-              if (item.kind === "gap") return (
-                <div className="gap-marker" key={item.key}>
+            {viewport.enabled && <div aria-hidden="true" style={{height:viewport.before}}/>}
+            {timeline.slice(viewport.start,viewport.end).map((item) => {
+              const row = (content: React.ReactNode) => viewport.enabled ?
+                <TranscriptViewportRow key={item.key} id={item.key} register={viewport.register}>{content}</TranscriptViewportRow> : content;
+              if (item.kind === "gap") return row(
+                <div className="gap-marker" key={item.key} data-timeline-key={item.key}>
                   {formatTime(item.time)} · {t(`diagnostics.incident.${incidentCode(item.related)}`)}
                   {incidentCode(item.related) === "unknown" && <> · {Array.from(new Set(item.related.map(e=>e.message).filter(Boolean))).join("；") || t("diagnostics.incident.pending")}</>}
                 </div>
               );
               const s = item.segment;
-              return (
+              return row(
               <TranscriptSegment
                 key={item.key}
                 segment={s}
@@ -940,14 +949,16 @@ export function SessionView({
               />
               );
             })}
+            {viewport.enabled && <div aria-hidden="true" style={{height:viewport.after}}/>}
             <div ref={end} className="subtitle-bottom" />
           </div>
           {!following && !!live.segments.length && (
             <button
               className="follow-button"
               onClick={() => {
-                setFollowing(true);
-                end.current?.scrollIntoView({ behavior: "smooth" });
+                followingRef.current=true;setFollowing(true);
+                if(viewport.enabled)viewport.scrollToIndex(timeline.length-1);
+                else end.current?.scrollIntoView({ behavior: "auto" });
               }}
             >
               <ArrowDown size={14} />
@@ -1023,6 +1034,7 @@ export function SessionView({
           )}
         </div>
         <div className="capture-main">
+          {live.settling && !live.active && <span className="tiny muted">{t("diagnostics.finalizingHint")}</span>}
           {live.active ? (
             <button className="stop-button" disabled={live.flushing} onClick={() => live.stop()}>
               <Square size={16} fill="currentColor" />
@@ -1043,7 +1055,8 @@ export function SessionView({
               ) : (
                 <Mic size={18} />
               )}
-              <span>{t(session.mode === "demo" ? "capture.startDemo" : "capture.start")}</span>
+              <span>{live.settling ? t(`diagnostics.phase.${finalizationLabel(live.health)}` as "diagnostics.phase.PENDING") :
+                live.elapsed>0 && session.mode === "real" ? t("diagnostics.continue") : t(session.mode === "demo" ? "capture.startDemo" : "capture.start")}</span>
             </button>
           )}
           {live.connection !== "connected" && !live.active && (
@@ -1114,6 +1127,10 @@ export function SessionView({
           close={() => setSelectedSource(null)}
         />
       )}
+      {manualTranscript !== null && <Dialog title={t("transcript.copyAll")} close={()=>setManualTranscript(null)}>
+        <p>{t("transcript.manualCopy")}</p>
+        <textarea aria-label={t("transcript.copyAll")} readOnly rows={14} value={manualTranscript} onFocus={e=>e.currentTarget.select()}/>
+      </Dialog>}
       {documentsOpen && (
         <Dialog title={t("sessionTools.documents")} className="session-documents" close={() => setDocumentsOpen(false)}>
             <div className="modal-title">
