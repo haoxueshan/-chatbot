@@ -277,12 +277,12 @@ if (phase === 'after') {
           observer?.observe({entryTypes:['longtask']});
           for(let rev=21;rev<=40;rev++){
             const text=`Korean English 원문 revision ${rev}`,translated='新译文'.repeat(rev%5+1),start=performance.now();
-            const base={session_id:id,stream_id:'fixture-stream',sentence_id:'perf-tail',source_revision:rev,event_seq:rev,mode:'demo'};
-            window.auditSockets.at(-1).event({...base,type:'transcript.partial',event_id:`mixed-source-${rev}`,text,start_ms:count*1000});
-            window.auditSockets.at(-1).event({...base,type:'translation.partial',event_seq:0,event_id:`mixed-mt-${rev}`,
-              preview_source_text:text,preview_request_id:rev,translation:translated,preview_complete:false});
-            while(!document.getElementById('sentence-perf-tail')?.textContent.includes(translated)){
-              if(performance.now()-start>5000)throw Error('Missing mixed update');await new Promise(requestAnimationFrame);
+            const base={session_id:id,stream_id:'fixture-stream',sentence_id:'perf-final-'+rev,source_revision:1,event_seq:rev*2,mode:'demo'};
+            window.auditSockets.at(-1).event({...base,type:'transcript.final',event_id:`mixed-source-${rev}`,text,start_ms:count*1000+rev*1000,end_ms:count*1000+rev*1000+500});
+            window.auditSockets.at(-1).event({...base,type:'translation.final',event_seq:rev*2+1,event_id:`mixed-mt-${rev}`,
+              translation_revision:1,translation:translated});
+            while(!document.getElementById('sentence-perf-final-'+rev)?.textContent.includes(translated)){
+              if(performance.now()-start>5000)throw Error(`Missing formal translation ${rev} for ${count} rows. Scroll ${list.scrollTop}/${list.scrollHeight-list.clientHeight}, target ${document.getElementById('sentence-perf-final-'+rev)?.textContent}, last ${[...list.querySelectorAll('.subtitle-segment')].at(-1)?.id}`);await new Promise(requestAnimationFrame);
             }
             await new Promise(requestAnimationFrame);mixed.push(performance.now()-start);
           }
@@ -297,7 +297,7 @@ if (phase === 'after') {
                   scroll_frame_interval_ms:scroll,long_task_durations_ms:observer ? longTasks : null,
                   js_heap_bytes:performance.memory?.usedJSHeapSize ?? null};
         }, {count,id:lesson.id});
-        assert.equal(await page.locator('.subtitle-list').getAttribute('data-total-count'),String(count+1));
+        assert.equal(await page.locator('.subtitle-list').getAttribute('data-total-count'),String(count+21));
         assert.ok(await page.locator('.subtitle-segment').count()<100,'only a bounded viewport is mounted');
         samples.push(sample);
         if(count===5000) {
@@ -346,7 +346,7 @@ if (phase === 'after') {
           await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{window.copiedTranscript=text;}}}));
           await page.getByRole('button',{name:'复制全部字幕',exact:true}).click();
           const copied=await page.evaluate(()=>window.copiedTranscript);
-          assert.equal(copied.split('\n\n').length,5001,'clipboard uses all records, including unmounted history');
+          assert.equal(copied.split('\n\n').length,5021,'clipboard uses all records, including unmounted history');
           assert.ok(copied.includes('History must not jump'));
           await page.screenshot({path:resolve(output,'virtual-transcript-5000.png')});
         }

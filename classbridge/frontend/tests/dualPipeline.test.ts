@@ -14,6 +14,7 @@ const e = (type: string, fields: Partial<BridgeEvent> = {}): BridgeEvent => ({
   stream_id: "stream",
   sentence_id: "1",
   source_revision: 1,
+  translation_revision: 1,
   start_ms: 100,
   end_ms: 500,
   mode: "real",
@@ -40,7 +41,7 @@ test("source displays immediately; translation touches no source reference or li
   assert.equal(s.sources, original);
   assert.equal(view(s)[0].source_status, "partial");
   assert.equal(view(s)[0].end_ms, 500);
-  assert.equal(view(s)[0].translation, "今天");
+  assert.equal(view(s)[0].translation, "");
   s = applyEvent(
     s,
     e("translation.final", { text: "FORGED FINAL", translation: "今天上课" }),
@@ -75,7 +76,7 @@ test("translation failure only changes the identified translation, never source"
 test("translation arriving first is bounded invisible metadata until matching source arrives", () => {
   let s = applyEvent(
     initialTranscript("lesson"),
-    e("translation.partial", {
+    e("translation.final", {
       source_status: "final",
       translation: "你好",
       text: "not source",
@@ -171,49 +172,6 @@ test("interrupted retains text on stop and a later final replaces it without dup
     }),
   );
   assert.equal(view(s)[0].text, "오늘 수업입니다.");
-});
-test("old translations cannot attach to new source; compatible completed prefixes stay provisional", () => {
-  let s = applyEvent(
-    initialTranscript("lesson"),
-    source({ stable_preview: "오늘", unstable_tail: " 수업" }),
-  );
-  s = applyEvent(
-    s,
-    e("translation.partial", {
-      translation: "今天",
-      preview_source_text: "오늘",
-      preview_request_id: 2,
-      preview_complete: true,
-    }),
-  );
-  s = applyEvent(
-    s,
-    source({
-      source_revision: 5,
-      text: "오늘 수업입니다",
-      stable_preview: "오늘 수업",
-      unstable_tail: "입니다",
-    }),
-  );
-  assert.equal(view(s)[0].translation, "今天");
-  assert.equal(view(s)[0].translation_final, false);
-  const sources = s.sources;
-  s = applyEvent(
-    s,
-    e("translation.final", { source_revision: 3, translation: "过期" }),
-  );
-  assert.equal(s.sources, sources);
-  assert.equal(view(s)[0].translation, "今天");
-  s = applyEvent(
-    s,
-    source({
-      source_revision: 6,
-      text: "어제 수업",
-      stable_preview: "어제",
-      unstable_tail: " 수업",
-    }),
-  );
-  assert.equal(view(s)[0].translation, "");
 });
 test("stream identity, deduplication, sequence and ownership survive replay", () => {
   const first = e("transcript.final", { text: "A", event_seq: 3 });
@@ -352,40 +310,4 @@ test("failed translation and historical provenance survive snapshot hydration", 
   assert.equal(view(s)[0].translation_status, "failed");
   assert.equal(view(s)[0].source_status, "final");
   assert.equal(view(s)[0].provenance, "user_correction");
-});
-
-test("old preview request cannot overwrite newer preview even with a higher source revision", () => {
-  let s = applyEvent(
-    initialTranscript("lesson"),
-    source({ stable_preview: "오늘", unstable_tail: " 수업" }),
-  );
-  s = applyEvent(
-    s,
-    e("translation.partial", {
-      preview_source_text: "오늘",
-      preview_complete: true,
-      preview_request_id: 3,
-      translation: "今天",
-    }),
-  );
-  s = applyEvent(
-    s,
-    source({
-      source_revision: 2,
-      text: "오늘 수업입니다",
-      stable_preview: "오늘",
-      unstable_tail: " 수업입니다",
-    }),
-  );
-  s = applyEvent(
-    s,
-    e("translation.partial", {
-      source_revision: 2,
-      preview_source_text: "오늘",
-      preview_request_id: 2,
-      translation: "迟到旧请求",
-    }),
-  );
-  assert.equal(view(s)[0].translation, "今天");
-  assert.equal(view(s)[0].text, "오늘 수업입니다");
 });

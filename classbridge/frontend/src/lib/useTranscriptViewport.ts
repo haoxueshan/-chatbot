@@ -65,6 +65,17 @@ export function useTranscriptViewport(items: {key:string}[], list:RefObject<HTML
     schedule();
     return ()=>{resize?.disconnect();observer.current=undefined;if(frame.current!==undefined)window.cancelAnimationFrame(frame.current);frame.current=undefined;};
   },[enabled,list,schedule]);
+  useLayoutEffect(()=>{
+    const el=list.current;
+    if(!enabled || !following.current || !el)return;
+    const bottom=Math.max(0,el.scrollHeight-el.clientHeight);
+    // Keep the current bottom through insertions before scroll events can
+    // interpret the previous bottom as a move into history.
+    if(Math.abs(bottom-el.scrollTop)>1){
+      el.scrollTop=bottom;
+      expectedScroll.current=el.scrollTop;
+    }
+  },[enabled,items.length,following,list]);
   useLayoutEffect(()=>{schedule();},[items,layoutToken,schedule,viewport.version]);
   const scrollToIndex=useCallback((index:number)=>{
     if(!enabledRef.current)return;
@@ -77,7 +88,11 @@ export function useTranscriptViewport(items: {key:string}[], list:RefObject<HTML
   const g=geometry.current;
   const top=following.current ? Math.max(0,g.total-viewport.height) : viewport.top;
   return {enabled,register,onScroll:schedule,scrollToIndex,
-    programmaticScroll:()=>{const expected=expectedScroll.current;expectedScroll.current=undefined;
-      return expected!==undefined && Math.abs((list.current?.scrollTop ?? -1)-expected)<1;},
+    programmaticScroll:()=>{
+      const expected=expectedScroll.current;
+      if(expected!==undefined && Math.abs((list.current?.scrollTop ?? -1)-expected)<1)return true;
+      expectedScroll.current=undefined;
+      return false;
+    },
     ...(enabled ? g.window(top,viewport.height) : {start:0,end:items.length,before:0,after:0})};
 }

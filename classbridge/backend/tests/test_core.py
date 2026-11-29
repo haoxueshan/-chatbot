@@ -297,7 +297,7 @@ async def test_filetrans_split_merge_retirement_and_retry_idempotency(factory,mo
 
 
 @pytest.mark.asyncio
-async def test_final_translation_streams_before_completion_and_tracks_latency(factory,monkeypatch):
+async def test_final_translation_persists_complete_text_and_measured_latency(factory,monkeypatch):
     from app.providers.aliyun import AliyunProvider
     async def translate(*args,**kwargs):
         yield '实时'
@@ -311,10 +311,11 @@ async def test_final_translation_streams_before_completion_and_tracks_latency(fa
     with factory() as db:
         partials=db.query(Event).filter_by(type='translation.partial').all()
         final=db.query(Event).filter_by(type='translation.final').one().payload
-        assert partials[0].payload['translation']=='实时'
-        assert partials[0].payload['source_status']=='final'
+        assert partials==[]
+        assert db.query(Event).filter_by(type='translation.started').count()==1
         assert final['translation']=='实时中文'
-        assert final['latency']['translation_final_ms']>=final['latency']['translation_first_ms']>=120
+        assert final['latency']['translation_final_ms']>=120
+        assert final['latency']['translation_model_final_ms']>=final['latency']['translation_model_first_ms']>=0
 
 
 @pytest.mark.asyncio
@@ -704,9 +705,7 @@ async def test_capture_health_reports_actual_audio_and_does_not_store_content(fa
         assert health['last_audio_age_ms']<1000
         assert -30<health['input_dbfs']<-20
         assert health['transcript_events']==1
-        metrics=health.pop('preview_metrics')
-        assert metrics['translation_preview_requests']==0 and metrics['asr_partial_events']==0
-        assert all(isinstance(v,(int,float)) for v in metrics.values())
+        assert 'preview_metrics' not in health
         assert health.pop('capture_state')=='CAPTURING'
         assert health.pop('asr_state')=='STREAMING'
         assert health.pop('buffer_state')=='NORMAL'

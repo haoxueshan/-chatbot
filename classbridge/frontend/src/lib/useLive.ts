@@ -225,7 +225,7 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
           if (currentCapture && e.diagnostics) recordHealth(e.diagnostics,e.event_seq);
           if (e.task_kind || currentCapture || !captureRequest.current)
             setNotice(e.message || "处理失败，请检查设置或重试");
-          if (activeRef.current && currentCapture) {
+          if (activeRef.current && currentCapture && !e.task_kind) {
             captureFailed.current=true;
             if (e.diagnostics) recordHealth(e.diagnostics,e.event_seq);
             // A rejected start never created an upstream capture to drain.

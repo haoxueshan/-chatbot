@@ -67,11 +67,6 @@ class AudioPressurePolicy:
     def defer_optional(self):
         return self.state in ('BUFFERING', 'DEGRADED', 'CRITICAL', 'OVERFLOW')
 
-    @property
-    def preview_interval_seconds(self):
-        return {'NORMAL': 0, 'BUFFERING': 1, 'DEGRADED': 2,
-                'CRITICAL': None, 'OVERFLOW': None}[self.state]
-
 
 # Coordination signal for the existing in-process worker, including its owned
 # thread. No queue references cross the boundary. External workers cannot see

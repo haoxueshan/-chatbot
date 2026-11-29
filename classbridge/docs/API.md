@@ -40,7 +40,7 @@
 
 Demo 仅支持 zh-CN，其他语言返回 422 / `demo_language_unsupported`，不会切换真实计费模式。术语字典可含 `target_language`，无标签默认 zh-CN：`{"source":"기억","target":"memory","target_language":"en"}`。单独原文热词仍用于 ASR，翻译只使用匹配目标语言的词对。
 
-`session.state` ready 与 `translation.partial/final`、`segment.updated` 带会话目标语言。缺少语言字段的历史事件只兼容 zh-CN；前端拒绝不匹配语言的译文而不改写原文。翻译 outbox payload 关联 `segment_id, source_revision, target_language`；预览缓存 digest 包含官方 `target_lang`。
+`session.state` ready、`translation.started`、`translation.final` 和 `segment.updated` 带会话目标语言。缺少语言字段的历史事件只兼容 zh-CN。译文按会话、识别流、句子、原文版本和目标语言匹配。正式翻译 Outbox 关联 `segment_id, source_revision, target_language`。
 
 ### 传输与恢复
 
@@ -72,7 +72,7 @@ Session返回captured_ms（已结束识别流的累计采音时长），与durat
 | transcript.partial | 当前句临时原文，可替换，不入索引 |
 | transcript.final | 稳定原文，新版本持久化；同时事务创建后续任务 |
 | transcript.interrupted | 最后收到但未定稿的 ASR 原文，持久恢复事件；不是正式证据，不触发翻译、索引或摘要任务 |
-| translation.partial | 临时译文；source_status=final时是稳定原文的流式译文 |
+| translation.started | 正式 Worker 已开始执行翻译，事件只含任务与原文身份 |
 | translation.final | 绑定原文版本的最终译文 |
 | segment.updated | 版本更新或retired墓碑，不能简单字符串追加 |
 | processing.failed | 可读错误code/message；带task_kind的后台失败不等同麦克风断线 |

@@ -41,6 +41,12 @@ export function CaptureDiagnostics({ health: h, observedAt, browserBufferMs }: {
     [t("diagnostics.resultBlocked"),n(h.asr_result_queue_blocked_ms)],
     [t("diagnostics.consumer"),n(h.asr_result_consume_p95_ms)],
     [t("diagnostics.database"),n(h.source_lookup_p95_ms)],
+    [t("sessionExtra.translate"), [
+      [t("sessionExtra.pendingTask"), h.translation_pending_tasks],
+      [t("sessionExtra.running"), h.translation_running_tasks],
+      [t("sessionExtra.completed"), h.translation_completed_tasks],
+      [t("sessionExtra.failed"), h.translation_failed_tasks],
+    ].map(([label, value]) => `${label} ${typeof value === "number" ? value : unknown}`).join(" / ")],
     [t("diagnostics.eventLoop"),n(h.event_loop_lag_p95_ms)],
     [t("diagnostics.eta"),n(h.estimated_time_to_overflow_ms)],
     [t("diagnostics.firstFailure"),h.first_failure_details?.limit_reasons?.join(" / ") || h.first_failure_code || unknown],

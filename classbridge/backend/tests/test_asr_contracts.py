@@ -18,7 +18,8 @@ def test_dependency_boundaries():
     for path in (app/'providers').rglob('*.py'):
         tree=ast.parse(path.read_text(encoding='utf-8'))
         imports=[node.module or '' for node in ast.walk(tree) if isinstance(node,ast.ImportFrom)]
-        assert not any(x.startswith(('app.models','sqlalchemy','app.services.knowledge','app.services.incremental_translation')) for x in imports),path
+        forbidden=('app.models','sqlalchemy','app.services.knowledge','app.services.translation')
+        assert not any(x==module or x.startswith(module+'.') for x in imports for module in forbidden),path
     for path in [app/'providers/asr/aliyun_protocol.py',app/'services/transcript_state.py']:
         tree=ast.parse(path.read_text(encoding='utf-8'))
         imports=[node.module or '' for node in ast.walk(tree) if isinstance(node,ast.ImportFrom)]
@@ -40,7 +41,6 @@ async def test_replacement_adapter_needs_only_normalized_events(factory,monkeypa
     adapter=create_asr_provider(SimpleNamespace(asr_provider='fixture'))
     with factory() as db:seed(db,mode='real')
     capture=LiveCapture(AsyncMock(),'lesson','alice');capture.stream_id='stream';capture.asr_provider=adapter
-    capture.update_legacy=lambda *a:None
     async def audio():yield bytes(200)
     async for event in adapter.stream_asr(audio()):await capture.consume(event)
     with factory() as db:

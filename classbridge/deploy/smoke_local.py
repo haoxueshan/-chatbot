@@ -60,7 +60,7 @@ async def smoke(base):
                     stopped = True
                 if stopped and event["type"] == "session.state" and event.get("state") == "stopped":
                     break
-        check("streaming partial and stable bilingual events", all(any(e["type"] == kind for e in events) for kind in ("transcript.partial", "transcript.final", "translation.partial", "translation.final")))
+        check("streaming partial and stable bilingual events", all(any(e["type"] == kind for e in events) for kind in ("transcript.partial", "transcript.final", "translation.final")))
         durable = [e["event_seq"] for e in events if e.get("event_seq")]
         check("durable events strictly ordered", durable == sorted(set(durable)))
         check("demo events never claim real mode", all(e.get("mode") == "demo" for e in events))

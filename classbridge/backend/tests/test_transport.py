@@ -108,38 +108,22 @@ async def test_coalesced_snapshot_wait_starts_when_replacement_arrives():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('backpressure', [False, True])
-async def test_revised_term_needs_independent_stable_prefix_sample(backpressure):
-    from app.services.stable_prefix import StablePrefixProcessor
-
-    processor = StablePrefixProcessor(min_stable_seconds=.25)
+async def test_revised_term_keeps_full_partial_snapshot(backpressure):
     queue = transport.ASRResultQueue({})
-
-    async def consume_partial(at):
-        event = await queue.get()
-        return processor.update(event['stream_id'], event['sentence_id'], event['text'], at)
-
-    await queue.put(snapshot('오늘은 Encoder 구조'))
-    await consume_partial(0)
-    await queue.put(snapshot('오늘은 Encoder 구조를'))
-    assert (await consume_partial(.5)).stable_preview == '오늘은 Encoder '
-
     if backpressure:
         for i in range(queue.maxsize - 1):
             await queue.put(snapshot('다른 문장', sid=f'other-{i}', final=True))
-    await queue.put(snapshot('오늘은 Decoder 구조'))
+    await queue.put(snapshot('오늘은 Encoder 구조'))
     await queue.put(snapshot('오늘은 Decoder 구조를'))
     if backpressure:
         for i in range(queue.maxsize - 1):
-            assert (await queue.get())['sentence_id'] == f'other-{i}'
+            event = await queue.get()
+            assert event['sentence_id'] == f'other-{i}' and event['final']
     else:
-        assert (await consume_partial(1)).stable_preview == '오늘은 '
-
-    revised = await consume_partial(1.5)
-    assert revised.stable_preview == ('오늘은 ' if backpressure else '오늘은 Decoder ')
-    assert not revised.is_final
+        assert (await queue.get())['text'] == '오늘은 Encoder 구조'
+    revised = await queue.get()
+    assert revised['text'] == '오늘은 Decoder 구조를' and not revised['final']
     assert queue.metrics['asr_partial_coalesced'] == int(backpressure)
-    await queue.put(snapshot('오늘은 Decoder 구조를 설명합니다'))
-    assert (await consume_partial(2)).stable_preview.startswith('오늘은 Decoder ')
 
 
 @pytest.mark.asyncio

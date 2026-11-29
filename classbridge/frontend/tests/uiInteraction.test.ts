@@ -465,10 +465,10 @@ test("subtitle labels and RTL direction follow the session snapshot despite pref
   const base={session_id:"lesson",stream_id:"s",sentence_id:"1",source_revision:1,translation_revision:1,event_seq:0,start_ms:0,end_ms:1000,mode:"real"};
   await act(async()=>socket.event({...base,type:"transcript.partial",event_id:"p",text:"한국어 원문"}));
   await act(async()=>socket.event({...base,type:"translation.partial",event_id:"t",translation:"مرحبا بالعالم",target_language:"ar"}));
-  assert.match(view.container.textContent!,/临时译文/);
-  assert.equal(view.container.querySelector('[lang="ar"]')?.getAttribute("dir"),"rtl");
+  assert.equal(view.container.querySelector('[lang="ar"]'),null);
   await act(async()=>socket.event({...base,type:"transcript.final",event_id:"f",event_seq:1,text:"한국어 원문"}));
-  assert.match(view.container.textContent!,/正在翻译为阿拉伯语/);
+  assert.match(view.container.textContent!,/等待翻译为阿拉伯语/);
+  assert.equal(view.container.querySelector('[lang="ar"]')?.getAttribute("dir"),"rtl");
   await act(async()=>socket.event({...base,type:"translation.final",event_id:"tf",event_seq:2,translation:"مرحبا بالعالم",target_language:"ar"}));
   assert.match(view.container.textContent!,/阿拉伯语翻译已完成/);
   await view.render(h(SessionView,{...props,preferences:{...preferences,target_language:"en"}}));
@@ -1069,7 +1069,7 @@ test("subtitle follow skips unchanged height, follows growth and respects histor
     height=1100;
     for(const callback of resize){callback();callback();}
     assert.equal(frames.size,1);await paint();assert.equal(scrolls,1);
-    await act(async()=>socket.event({...source,type:'translation.final',event_id:'done',event_seq:30,translation:'完整译文'}));await paint();
+    await act(async()=>socket.event({...source,type:'translation.final',event_id:'done',event_seq:30,translation_revision:1,translation:'完整译文'}));await paint();
     assert.equal(scrolls,1);assert.equal(top,900);
     await act(async()=>{top=0;list.dispatchEvent(new Event('scroll'));});
     height=1200;
@@ -1080,31 +1080,31 @@ test("subtitle follow skips unchanged height, follows growth and respects histor
   } finally {window.requestAnimationFrame=originalRAF;window.cancelAnimationFrame=originalCancel;globalThis.ResizeObserver=originalObserver;}
 });
 
-test("incremental subtitle DOM separates reversible source and mutable Chinese without reopening capture", async () => {
-  const view = await mount(h(SessionView, { session: { ...lesson, mode: "real" }, preferences,
+test("partial source has no translation placeholder and formal errors do not stop capture", async () => {
+  const view = await mount(h(SessionView, { session: lesson, preferences,
     onActivity() {}, refresh() {}, back() {}, notify() {}, openSession() {}, deleted() {} }));
   const socket = Socket.instances.at(-1)!;
   await act(async () => socket.open());
-  const base = { session_id: "lesson", stream_id: "s", sentence_id: "1", source_revision: 1,
-    translation_revision: 1, event_seq: 0, start_ms: 0, end_ms: 1000, mode: "real" };
-  await act(async () => socket.event({ ...base, type: "transcript.partial", event_id: "p",
-    text: "오늘은 RAG 배웁니다.", stable_preview: "오늘은 RAG ", unstable_tail: "배웁니다." }));
-  assert.equal(view.container.querySelector(".stable-source-preview")?.textContent, "오늘은 RAG ");
-  assert.equal(view.container.querySelector(".unstable-source-tail")?.textContent, "배웁니다.");
-  await act(async () => socket.event({ ...base, type: "translation.partial", event_id: "t",
-    translation: "今天学习 RAG", preview_source_text: "오늘은 RAG", preview_request_id: 1, preview_complete: true }));
-  assert.match(view.container.textContent!, /临时翻译预览/);
-  await act(async () => socket.event({ ...base, type: "translation.partial", event_id: "replacement",
-    translation: "新请求很长但尚未完整", preview_source_text: "오늘은 RAG", preview_request_id: 2, preview_complete: false }));
-  await act(async () => socket.event({ ...base, type: "processing.failed", event_id: "failed", task_kind: "translate",
-    message: "mock failure" }));
-  assert.equal(view.container.querySelector('.translation-text')?.textContent,'今天学习 RAG');
-  assert.match(view.container.textContent!,/翻译更新失败/);
-  await act(async () => socket.event({ ...base, type: "transcript.final", event_id: "f", event_seq: 1,
-    source_revision: 2, text: "오늘은 RAG 배웁니다." }));
-  assert.equal(view.container.querySelector(".unstable-source-tail"), null);
-  assert.equal(Socket.instances.length, 1);
-  assert.equal(socket.sent.filter(x => x.type === "start").length, 0);
+  await click("开始模拟");
+  const request = socket.sent.find(x => x.type === "start");
+  const base = { session_id: lesson.id, stream_id: "s", sentence_id: "1", source_revision: 1,
+    translation_revision: 1, start_ms: 0, end_ms: 1000, mode: "demo" };
+  await act(async () => socket.event({ ...base, type: "session.state", request_id: request.request_id,
+    state: "recording", ready: true, event_id: "ready", event_seq: 1 }));
+  await act(async () => socket.event({ ...base, type: "transcript.partial", event_id: "p", event_seq: 0, text: "오늘 RAG" }));
+  assert.match(view.container.querySelector(".source-text")?.textContent ?? "", /오늘 RAG/);
+  assert.equal(view.container.querySelector(".translation-text"), null);
+  await click("隐藏原文");
+  assert.equal(view.container.querySelector(".subtitle-segment"), null);
+  assert.match(view.container.querySelector(".subtitle-list")?.textContent ?? "", /识别中/);
+  await act(async () => socket.event({ ...base, type: "transcript.final", event_id: "f", event_seq: 2, text: "오늘 RAG." }));
+  assert.match(view.container.querySelector(".translation-text")?.textContent ?? "", /等待翻译/);
+  await act(async () => socket.event({ ...base, type: "translation.started", event_id: "mt-start", event_seq: 3 }));
+  assert.match(view.container.querySelector(".translation-text")?.textContent ?? "", /正在翻译/);
+  await act(async () => socket.event({ ...base, type: "processing.failed", event_id: "mt-failed",
+    event_seq: 4, task_kind: "translate", message: "mock failure" }));
+  assert.match(view.container.querySelector(".translation-text")?.textContent ?? "", /翻译失败/);
+  assert.equal(socket.sent.filter(x => x.type === "stop").length, 0);
 });
 
 test("App ignores stale session reads and restores hash when back navigation is blocked by capture", async () => {

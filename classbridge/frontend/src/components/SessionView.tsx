@@ -249,7 +249,6 @@ export function SessionView({
     try { window.localStorage.setItem("classbridge.microphone.v1", id); }
     catch { /* private mode/storage restrictions */ }
   };
-  const timeline = useMemo(() => buildTimeline(live.segments, live.gaps), [live.segments, live.gaps]);
   const [tab, setTab] = useState<"subtitles" | "summary" | "chat">("subtitles"),
     [sideTab, setSideTab] = useState<"summary" | "chat">("summary"),
     [sidebar, setSidebar] = useState(true),
@@ -261,6 +260,10 @@ export function SessionView({
     [exporting, setExporting] = useState(false),
     [exportBusy, setExportBusy] = useState(false),
     [documentsOpen, setDocumentsOpen] = useState(false);
+  const timeline = useMemo(() => buildTimeline(
+    showOriginal ? live.segments : live.segments.filter(s => s.source_status !== "partial"),
+    live.gaps,
+  ), [live.segments, live.gaps, showOriginal]);
   const list = useRef<HTMLDivElement>(null),
     end = useRef<HTMLDivElement>(null);
   const refreshFollowTarget = useRef<(() => void) | null>(null);
@@ -748,9 +751,8 @@ export function SessionView({
                       [
                         "source_first_ms",
                         "source_final_ms",
-                        "translation_first_ms",
+                        "final_source_to_translation_ms",
                         "translation_final_ms",
-                        "preview_first_ms",
                         "translation_queue_ms",
                         "translation_model_first_ms",
                         "translation_model_final_ms",
@@ -762,9 +764,8 @@ export function SessionView({
                         {
                           source_first_ms: t("sessionExtra.source_first_ms"),
                           source_final_ms: t("sessionExtra.source_final_ms"),
-                          translation_first_ms: t("sessionExtra.translation_first_ms"),
+                          final_source_to_translation_ms: t("sessionExtra.final_source_to_translation_ms"),
                           translation_final_ms: t("sessionExtra.translation_final_ms"),
-                          preview_first_ms: t("sessionExtra.preview_first_ms"),
                           translation_queue_ms: t("sessionExtra.translation_queue_ms"),
                           translation_model_first_ms: t("sessionExtra.translation_model_first_ms"),
                           translation_model_final_ms: t("sessionExtra.translation_model_final_ms"),
@@ -837,7 +838,7 @@ export function SessionView({
               {t("transcript.title")}<span>{t("transcript.count", { count: live.segments.length })}</span>
             </h2>
             <button className="text-button" disabled={!live.segments.length} onClick={async()=>{
-              const text=live.segments.map(s=>`${formatTime(s.start_ms)} · ${t(s.source_status === "interrupted" ? "transcript.uncertain" : s.source_final ? "transcript.final" : "transcript.partial")}\n${s.text}\n${s.translation || ""}${s.translation && !s.translation_final ? ` (${t("translation.revisable")})` : ""}`).join("\n\n");
+              const text=live.segments.map(s=>`${formatTime(s.start_ms)} · ${t(s.source_status === "interrupted" ? "transcript.uncertain" : s.source_final ? "transcript.final" : "transcript.partial")}\n${s.text}\n${s.translation || ""}`).join("\n\n");
               try { await navigator.clipboard.writeText(text);notify(t("transcript.copied")); }
               catch { setManualTranscript(text); }
             }}>{t("transcript.copyAll")}</button>
@@ -893,6 +894,8 @@ export function SessionView({
               </div>
             )}
             {viewport.enabled && <div aria-hidden="true" style={{height:viewport.before}}/>}
+            {!showOriginal && live.active && live.segments.some(s => s.source_status === "partial") &&
+              <p className="tiny muted" role="status">{t("transcript.partial")}</p>}
             {timeline.slice(viewport.start,viewport.end).map((item) => {
               const row = (content: React.ReactNode) => viewport.enabled ?
                 <TranscriptViewportRow key={item.key} id={item.key} register={viewport.register}>{content}</TranscriptViewportRow> : content;

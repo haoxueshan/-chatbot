@@ -8,7 +8,7 @@ import pytest
 from app.config import settings
 from app.models import ProcessingTask,Outbox,SegmentRevision,Translation,Event,User,now
 from app.services.events import save_final,enqueue
-from app.services.incremental_translation import reuse_candidate,validated_reuse,translation_spec,spec_digest
+from app.services.translation import validated_legacy_translation,translation_spec,spec_digest
 from app.services import translation_dispatch
 from app.workers import tasks
 from test_core import factory,seed
@@ -17,17 +17,17 @@ from test_core import factory,seed
 def prepare(factory,candidate=None):
     with factory() as db:
         seed(db,mode='real')
-        save_final(db,'lesson','stream','stream:1',2,'Hello world.',0,1000,preview_candidate=candidate)
+        save_final(db,'lesson','stream','stream:1',2,'Hello world.',0,1000)
         row=db.query(SegmentRevision).one()
         task=db.query(ProcessingTask).filter_by(kind='translate').one()
+        if candidate is not None:
+            task.payload={**task.payload,'preview_candidate':candidate}
+            db.commit()
         return task.id,row.id
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('incremental',[False,True])
-async def test_hundred_tokens_use_configured_cadence_and_keep_first_and_final(factory,monkeypatch,incremental):
-    monkeypatch.setattr(settings,'incremental_translation_enabled',incremental)
-    monkeypatch.setattr(settings,'translation_emit_seconds',.25)
+async def test_hundred_tokens_persist_only_complete_translation(factory,monkeypatch):
     tid,sid=prepare(factory);clock=[100.];first=[]
     monkeypatch.setattr(time,'monotonic',lambda:clock[0])
     async def model(self,text,**kwargs):
@@ -35,22 +35,18 @@ async def test_hundred_tokens_use_configured_cadence_and_keep_first_and_final(fa
             clock[0]=100+i*.01
             yield str(i%10)
             if i==0:
-                with factory() as db:first.extend(e.payload['translation'] for e in db.query(Event).filter_by(type='translation.partial'))
+                with factory() as db:first.extend(e.type for e in db.query(Event).filter(Event.type.like('translation.%')))
     monkeypatch.setattr('app.providers.aliyun.AliyunProvider.translate_stream',model)
     await tasks.execute_task(tid)
     with factory() as db:
         events=db.query(Event).filter_by(type='translation.partial').order_by(Event.event_seq).all()
-        print({'incremental':incremental,'formal_partials':len(events)})
-        assert len(events)==4 and first==['0']
-        assert len({e.payload['translation'] for e in events})==len(events)
+        assert events==[] and first==['translation.started']
         assert db.query(Translation).one().text==''.join(str(i%10) for i in range(100))
         assert db.query(Event).filter_by(type='translation.final').count()==1
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('incremental',[False,True])
-async def test_timestamp_final_revision_reuses_exact_completed_translation(factory,monkeypatch,incremental):
-    monkeypatch.setattr(settings,'incremental_translation_enabled',incremental)
+async def test_timestamp_final_revision_reuses_exact_completed_translation(factory,monkeypatch):
     tid,sid=prepare(factory);calls=[]
     async def model(self,text,**kwargs):calls.append(text);yield '完整译文'
     monkeypatch.setattr('app.providers.aliyun.AliyunProvider.translate_stream',model)
@@ -94,13 +90,13 @@ async def test_formal_reuse_requires_content_language_spec_and_completion(factor
 
 def candidate(text='Hello world.'):
     record={'text':text,'translation':'你好世界。','spec_digest':spec_digest(translation_spec(settings,[])),
-        'stream_id':'stream','sentence_id':'stream:1','completed_at':100,'complete':True}
-    return reuse_candidate(SimpleNamespace(completed=record),text,2,settings,stamp=101)
+        'stream_id':'stream','sentence_id':'stream:1','saved_at':now().isoformat(),'expires_at':(now()+timedelta(seconds=30)).isoformat(),
+        'source_revision':2,'complete':True}
+    return record
 
 
 @pytest.mark.asyncio
 async def test_safe_reuse_is_durable_formal_idempotent_and_not_paid(factory,monkeypatch):
-    monkeypatch.setattr(settings,'incremental_translation_enabled',True)
     tid,sid=prepare(factory,candidate())
     def forbidden(*args,**kwargs):raise AssertionError('no paid call for exact reuse')
     monkeypatch.setattr('app.providers.aliyun.AliyunProvider.translate_stream',forbidden)
@@ -125,7 +121,7 @@ async def test_safe_reuse_is_durable_formal_idempotent_and_not_paid(factory,monk
 def test_reuse_validation_rejects_mismatch(field,value):
     c=candidate();c[field]=value
     row=SimpleNamespace(text='Hello world.',stream_id='stream',sentence_id='stream:1',source_revision=2)
-    assert validated_reuse(c,row,translation_spec(settings,[]),now()) is None
+    assert validated_legacy_translation(c,row,translation_spec(settings,[]),now()) is None
 
 
 @pytest.mark.parametrize('field,value',[
@@ -134,12 +130,11 @@ def test_reuse_validation_rejects_mismatch(field,value):
 def test_reuse_checks_all_translation_configuration(field,value):
     spec=translation_spec(settings,[]);spec[field]=value
     row=SimpleNamespace(text='Hello world.',stream_id='stream',sentence_id='stream:1',source_revision=2)
-    assert validated_reuse(candidate(),row,spec,now()) is None
+    assert validated_legacy_translation(candidate(),row,spec,now()) is None
 
 
 @pytest.mark.asyncio
-async def test_mismatch_falls_back_to_streaming_and_batches_database_events(factory,monkeypatch):
-    monkeypatch.setattr(settings,'incremental_translation_enabled',True)
+async def test_mismatch_falls_back_to_one_formal_request_without_token_events(factory,monkeypatch):
     c=candidate();c['text']='not final source';tid,sid=prepare(factory,c)
     calls=[]
     async def model(self,text,**kwargs):
@@ -149,14 +144,13 @@ async def test_mismatch_falls_back_to_streaming_and_batches_database_events(fact
     await tasks.execute_task(tid)
     with factory() as db:
         assert calls==['Hello world.']
-        assert db.query(Event).filter_by(type='translation.partial').count()==1
+        assert db.query(Event).filter_by(type='translation.partial').count()==0
         assert len(db.query(Translation).one().text)==100
         assert db.get(SegmentRevision,sid).latency['translation_reused'] is False
         assert db.get(SegmentRevision,sid).latency['translation_queue_ms']>=0
 
 
 def test_priority_and_backoff_filter_before_limit(factory,monkeypatch):
-    monkeypatch.setattr(settings,'incremental_translation_enabled',True)
     with factory() as db:
         seed(db)
         for i in range(60):
@@ -169,7 +163,6 @@ def test_priority_and_backoff_filter_before_limit(factory,monkeypatch):
 
 @pytest.mark.asyncio
 async def test_only_committed_outbox_wakes_worker(factory,monkeypatch):
-    monkeypatch.setattr(settings,'incremental_translation_enabled',True)
     wake=asyncio.Event()
     monkeypatch.setattr(translation_dispatch,'worker_loop',asyncio.get_running_loop())
     monkeypatch.setattr(translation_dispatch,'worker_wakeup',wake)
@@ -185,7 +178,6 @@ async def test_only_committed_outbox_wakes_worker(factory,monkeypatch):
 
 @pytest.mark.asyncio
 async def test_local_worker_reserves_capacity_without_adding_workers(factory,monkeypatch):
-    monkeypatch.setattr(settings,'incremental_translation_enabled',True)
     monkeypatch.setattr(tasks,'expire_audio',lambda:None)
     monkeypatch.setattr(tasks,'recover_abandoned',lambda:None)
     started=[];block=asyncio.Event();translated=asyncio.Event()
@@ -211,16 +203,9 @@ async def test_local_worker_reserves_capacity_without_adding_workers(factory,mon
         with contextlib.suppress(asyncio.CancelledError):await worker
 
 
-def test_preview_cache_requires_complete_exact_fresh_result():
-    entry=SimpleNamespace(completed=None)
-    assert reuse_candidate(entry,'x',2,settings,stamp=1) is None
-    entry.completed={'complete':True,'text':'x','translation':'中','completed_at':0}
-    assert reuse_candidate(entry,'y',2,settings,stamp=1) is None
-    assert reuse_candidate(entry,'x',2,settings,stamp=100) is None
 
 
 def test_celery_priority_and_duplicate_dispatch_bound(factory,monkeypatch):
-    monkeypatch.setattr(settings,'incremental_translation_enabled',True)
     calls=[]
     monkeypatch.setattr(tasks.process_task,'apply_async',lambda **kwargs:calls.append(kwargs))
     with factory() as db:
@@ -233,64 +218,12 @@ def test_celery_priority_and_duplicate_dispatch_bound(factory,monkeypatch):
     assert [c['priority'] for c in calls]==[0,6]
 
 
-@pytest.mark.asyncio
-async def test_live_completed_preview_flows_through_outbox_and_formal_save(factory,monkeypatch):
-    from app.ws.live import LiveCapture
-    from app.services.incremental_translation import PreviewBudget
-    monkeypatch.setattr(settings,'incremental_translation_enabled',True)
-    calls=[]
-    async def provider(self,text,**kwargs):calls.append(text);yield '今天学习。'
-    monkeypatch.setattr('app.providers.aliyun.AliyunProvider.translate_stream',provider)
-    with factory() as db:seed(db,mode='real')
-    capture=LiveCapture(AsyncMock(),'lesson','alice')
-    capture.mode='real';capture.stream_id='stream';capture.started=time.monotonic()
-    event={'sentence_id':'1','text':'오늘 공부합니다.','start_ms':0,'end_ms':1000,'final':False}
-    await capture.consume(event)
-    capture.preview.budget=PreviewBudget()
-    capture.preview.sentences['stream:1'].first_at-=3
-    capture.preview.tick()
-    for _ in range(4):await asyncio.sleep(0)
-    assert capture.preview.sentences['stream:1'].completed
-    await capture.consume({**event,'final':True})
-    with factory() as db:
-        task=db.query(ProcessingTask).filter_by(kind='translate').one()
-        assert task.payload['preview_candidate']['source_revision']==2
-        tid=task.id
-        assert db.query(Translation).count()==0 # durable worker still owns final publication
-    await tasks.execute_task(tid)
-    with factory() as db:
-        assert db.query(Translation).one().text=='今天学习。'
-        assert db.query(Event).filter_by(type='translation.final').count()==1
-    assert calls==['오늘 공부합니다.']
-    await capture.preview.close()
 
 
-@pytest.mark.asyncio
-async def test_legacy_complete_preview_uses_verified_outbox_final_without_restart(factory,monkeypatch):
-    from app.ws.live import LiveCapture
-    from app.services.incremental_translation import PreviewBudget
-    monkeypatch.setattr(settings,'incremental_translation_enabled',False)
-    monkeypatch.setattr('app.services.incremental_translation.preview_budget',PreviewBudget())
-    calls=[]
-    async def provider(self,text,**kwargs):calls.append(text);yield '完整译文'
-    monkeypatch.setattr('app.providers.aliyun.AliyunProvider.translate_stream',provider)
-    with factory() as db:seed(db,mode='real')
-    capture=LiveCapture(AsyncMock(),'lesson','alice');capture.mode='real';capture.stream_id='stream';capture.started=time.monotonic()
-    event={'sentence_id':'1','text':'오늘은 인공지능을 공부합니다.','start_ms':0,'end_ms':1000}
-    await capture.consume(event)
-    await asyncio.gather(*capture.translation_tasks.values())
-    await capture.consume({**event,'final':True})
-    with factory() as db:tid=db.query(ProcessingTask).filter_by(kind='translate').one().id
-    await tasks.execute_task(tid)
-    assert calls==[event['text']]
-    with factory() as db:
-        assert db.query(Translation).one().text=='完整译文'
-        assert db.query(Event).filter_by(type='translation.final').count()==1
 
 
 @pytest.mark.asyncio
 async def test_concurrent_delivery_claims_one_paid_translation(factory,monkeypatch):
-    monkeypatch.setattr(settings,'incremental_translation_enabled',True)
     tid,_=prepare(factory)
     calls=[]
     async def model(self,text,**kwargs):

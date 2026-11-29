@@ -46,9 +46,9 @@ docker compose --env-file .env -f deploy/compose.yaml exec api alembic current
 
 - 文件夹迁移版本为 `0005`（上游 `0004`）。SQLite 使用原生 `ALTER TABLE` 添加可空外键列，不重建会话父表；已有会话保持未分类。升级前仍须停止写入并备份。
 - 文件夹非空时迁移拒绝降级，避免丢失分类。不要绕过检查；需要回滚时优先在隔离环境验证升级前备份恢复方案。临时 SQLite 回归不能代替生产 PostgreSQL 迁移及恢复演练。
-- `.env.example` 中增量预览默认开启，稳定等待为 `0.25` 秒、预览间隔 `0.5` 秒、进程预算 `40` 次/分钟、翻译输出间隔 `0.1` 秒。已有 `.env` 不会随代码更新自动覆盖，应逐项审核后修改，随后重启 API 和 worker。
-- 登录后的 `GET /api/settings` 返回 `translation_runtime` 白名单诊断，可用于核对 API 实际生效配置；该结果不能证明独立 worker 的配置一致。预览预算为进程内共享，不是跨进程全局限流。
-- 将 `INCREMENTAL_TRANSLATION_ENABLED=false` 会退回旧预览路径，不会关闭最终翻译，也不会更改音频采集及 ASR。
+- P6.1 仅翻译已提交的正式原文。现有 Compose 通过 `.env` 向服务传递配置。`TRANSLATION_MODEL`、`MODEL_TIMEOUT_SECONDS` 继续生效，`TRANSLATION_POLL_SECONDS` 默认 0.1 秒，`TRANSLATION_MAX_CHARS` 默认 65536 字符。
+- 旧的 `INCREMENTAL_TRANSLATION_ENABLED`、`PREVIEW_*` 和 `TRANSLATION_EMIT_SECONDS` 会被忽略。已有 `.env` 可直接沿用。登录后的 `GET /api/settings` 可检查 API 的 `translation_runtime`，独立 Worker 使用它自身进程的环境。
+- 发布时先结束活动录音，再同步更新 API、Worker、Celery Beat 和前端。P6.1 无数据库迁移。已有译文保留，旧翻译任务按原有身份校验和不确定交付保护处理。
 
 ## 备份和恢复
 

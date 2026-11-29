@@ -42,6 +42,6 @@ test("interrupted source remains visible even with originals hidden and failed C
     onActivity(){},refresh(){},back(){},notify(){},openSession(){},deleted(){}
   }));
   assert.ok(html.includes("识别未完成 · 待确认"));assert.ok(html.includes("미완성 원문"));
-  assert.ok(html.includes("对应原文尚未正式确认"));assert.ok(html.includes("翻译失败，原文已保留"));
+  assert.ok(!html.includes("等待翻译"));assert.ok(html.includes("翻译失败，原文已保留"));
   assert.ok(html.includes("原文已定稿"));assert.ok(!html.includes("正在理解这一句"));
 });

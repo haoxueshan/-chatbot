@@ -181,7 +181,7 @@ test("stopping retains unconfirmed captions; stable final translations may finis
   );
   state = applyEvent(
     state,
-    event("translation.partial", {
+    event("translation.final", {
       source_revision: 3,
       source_status: "final",
       translation: "中文",
@@ -191,18 +191,18 @@ test("stopping retains unconfirmed captions; stable final translations may finis
   assert.equal(orderedSegments(state)[0].source_final, true);
   assert.equal(orderedSegments(state)[0].translation, "中文");
 });
-test("out-of-order same-version partial tokens cannot shrink accumulated translation", () => {
+test("out-of-order formal events cannot replace newer complete translations", () => {
   let state = applyEvent(
     initialTranscript("session"),
     event("transcript.final"),
   );
   state = applyEvent(
     state,
-    event("translation.partial", { translation: "完整内容", event_seq: 5 }),
+    event("translation.final", { translation: "完整内容", translation_revision: 2, event_seq: 5 }),
   );
   state = applyEvent(
     state,
-    event("translation.partial", { translation: "完整", event_seq: 4 }),
+    event("translation.final", { translation: "完整", translation_revision: 1, event_seq: 4 }),
   );
   assert.equal(orderedSegments(state)[0].translation, "完整内容");
 });

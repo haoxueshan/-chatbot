@@ -36,18 +36,11 @@ class Preferences(BaseModel):
 
 
 def translation_runtime_status():
-    # Explicit allowlist: never serialize Settings wholesale (it contains secrets).
-    fields = (
-        'incremental_translation_enabled', 'preview_min_stable_seconds',
-        'preview_interval_seconds', 'preview_max_wait_seconds', 'preview_min_words',
-        'preview_min_change_chars', 'preview_concurrency', 'preview_calls_per_minute',
-        'translation_poll_seconds', 'translation_emit_seconds',
-    )
     return {
-        **{name: getattr(settings, name) for name in fields},
         'model': settings.translation_model,
-        'mode': 'incremental' if settings.incremental_translation_enabled else 'legacy',
-        'budget_scope': 'process',
+        'mode': 'final_only',
+        'translation_poll_seconds': settings.translation_poll_seconds,
+        'translation_max_chars': settings.translation_max_chars,
     }
 
 

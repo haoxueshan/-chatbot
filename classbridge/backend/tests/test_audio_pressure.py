@@ -14,12 +14,6 @@ from test_core import factory, seed, client
 RUNTIME = dict(server_queue_warning_ms=1500, server_queue_high_water_ms=3000, server_queue_max_ms=8000)
 
 
-@pytest.mark.parametrize(('old','new'),[('We can','We cannot'),('공부합니다','공부합니다만'),
-    ('10','100'),('Is this correct?','Is this correct.')])
-def test_request_input_semantic_changes_invalidate_preview(old,new):
-    from app.services.stable_prefix import preview_compatible
-    assert not preview_compatible(new,old)
-    assert preview_compatible(old+' next topic',old)
 
 
 @pytest.mark.parametrize(('backlog','state'),[(0,'NORMAL'),(1500,'BUFFERING'),(3000,'DEGRADED'),(6400,'CRITICAL'),(8000,'CRITICAL')])
@@ -48,15 +42,14 @@ def test_runtime_capacity_eta_and_sustained_growth():
 def test_recovery_is_stable_monotonic_and_gradual():
     p=AudioPressurePolicy()
     p.observe({'outstanding_audio_ms':6500},RUNTIME,0)
-    assert p.preview_interval_seconds is None
     for at in (1,2,3.9):p.observe({'outstanding_audio_ms':200},RUNTIME,at)
     assert p.state=='CRITICAL'
     p.observe({'outstanding_audio_ms':200,'backlog_growth_ms_per_second':10},RUNTIME,4)
     p.observe({'outstanding_audio_ms':200},RUNTIME,5)
     p.observe({'outstanding_audio_ms':200},RUNTIME,8)
-    assert p.state=='DEGRADED' and p.preview_interval_seconds==2 and p.defer_optional
+    assert p.state=='DEGRADED' and p.defer_optional
     p.observe({'outstanding_audio_ms':200},RUNTIME,11)
-    assert p.state=='BUFFERING' and p.preview_interval_seconds==1 and p.defer_optional
+    assert p.state=='BUFFERING' and p.defer_optional
     p.observe({'outstanding_audio_ms':200},RUNTIME,14)
     assert p.state=='NORMAL' and not p.defer_optional
 
@@ -143,7 +136,7 @@ async def test_ready_publication_waits_for_loop_install_and_accepts_immediate_fi
 @pytest.mark.asyncio
 async def test_finalization_health_is_replaceable_and_immediate():
     c=LiveCapture(AsyncMock(),'lesson','alice');c.stream_id='stream';c.mode='real';c.target_language='zh-CN'
-    c.ready=True;c.stopping=True;c.delivery=asyncio.create_task(c.deliver_previews())
+    c.ready=True;c.stopping=True;c.delivery=asyncio.create_task(c.deliver_transient())
     delivered=asyncio.Event()
     c.ws.send_json.side_effect=lambda _:delivered.set()
     reporter=asyncio.create_task(c.report_health())
@@ -198,34 +191,6 @@ async def test_preparation_installs_runtime_on_loop_and_resets_only_current_fail
         assert db.query(Event).filter_by(type='processing.failed').one().payload['diagnostics']['first_failure_details']==first
 
 
-@pytest.mark.asyncio
-async def test_critical_pressure_pauses_new_previews_without_cancelling_paid_request():
-    from app.config import Settings
-    from app.services.incremental_translation import IncrementalTranslator,PreviewBudget,translation_spec
-    config=Settings(_env_file=None,preview_max_wait_seconds=.5)
-    clock=[100.]
-    entered=asyncio.Event();release=asyncio.Event();cancelled=[];calls=[]
-    class MockMT:
-        async def translate_stream(self,text,**kwargs):
-            calls.append(text);entered.set()
-            try:await release.wait()
-            except asyncio.CancelledError:cancelled.append(text);raise
-            yield '临时译文'
-    c=LiveCapture(AsyncMock(),'mock-pressure','mock');c.stream_id='stream'
-    c.preview=IncrementalTranslator(config,'stream',translation_spec(config,[]),MockMT(),AsyncMock(),budget=PreviewBudget(),clock=lambda:clock[0])
-    try:
-        c.preview.update('1',1,'We study neural networks today.',0,1000)
-        clock[0]=101.;c.preview.tick()
-        await asyncio.wait_for(entered.wait(),1)
-        c.observe_pressure({'outstanding_audio_ms':6500})
-        assert c.pressure.state=='CRITICAL' and c.preview.admission_interval_seconds is None
-        c.preview.update('2',1,'Another sentence is ready.',1000,2000);c.preview.tick()
-        release.set()
-        await asyncio.gather(*list(c.preview.tasks))
-        for _ in range(3):await asyncio.sleep(0)
-        assert len(calls)==1 and not cancelled and c.preview.metrics['completed']==1
-    finally:
-        release.set();await c.preview.close();set_optional_deferred(c.session_id,c.stream_id,False)
 
 
 @pytest.mark.asyncio

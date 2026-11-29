@@ -271,12 +271,6 @@
   font-size: 12px;
   color: var(--cb-muted);
 }
-.stable-source-preview {
-  color: hsl(var(--foreground));
-}
-.unstable-source-tail {
-  color: hsl(var(--muted-foreground));
-}
 .source-text {
   font-size: 16px;
   color: var(--cb-soft);
@@ -291,24 +285,6 @@
   font-weight: 550;
   letter-spacing: 0.2px;
   color: var(--cb-text);
-}
-.translation-text.temporary {
-  color: var(--cb-soft);
-}
-.translation-waiting {
-  font-size: 12px;
-  font-weight: 400;
-  color: var(--cb-muted);
-}
-.typing-dots {
-  color: var(--cb-soft);
-  letter-spacing: 2px;
-}
-.temporary-label {
-  font-size: 12px;
-  color: var(--cb-soft);
-  display: block;
-  margin-top: 3px;
 }
 .subtitle-bottom {
   height: 8px;

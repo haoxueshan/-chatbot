@@ -10,13 +10,12 @@ from app.config import settings
 from app.models import User, Session, Translation, SegmentRevision, ProcessingTask, Event, Chunk
 from app.providers.aliyun import AliyunProvider, ProviderError
 from app.services.events import save_final, save_translation, serialize_segment
-from app.services.incremental_translation import translation_spec, spec_digest, validated_reuse, IncrementalTranslator, PreviewBudget
+from app.services.translation import translation_spec, spec_digest, validated_legacy_translation
 from app.services.translation_languages import LANGUAGES, target_name, translation_terms
 from app.workers.tasks import translate
 from app.ws.live import LiveCapture
 from test_core import factory, client, seed
 from test_providers import config, install_http
-from test_incremental_translation import config as preview_config, flush
 
 
 TERMS = ['인지심리학', {'source': 'memory', 'target': '记忆'},
@@ -121,50 +120,19 @@ async def test_formal_task_freezes_language_versions_and_rejects_mismatch(factor
         with pytest.raises(ValueError):save_translation(db,source.id,'wrong',target_language='ja')
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('incremental',[False,True])
-async def test_live_preview_and_ready_keep_session_target(factory, monkeypatch, incremental):
-    monkeypatch.setattr(settings,'incremental_translation_enabled',incremental)
-    calls=[]
-    async def mock_mt(self,text,**kwargs):calls.append(kwargs);yield 'English preview'
-    monkeypatch.setattr(AliyunProvider,'translate_stream',mock_mt)
-    with factory() as db:
-        session=seed(db,mode='real');session.target_language='en'
-        db.get(User,'alice').settings={'target_language':'ja','terms':TERMS};db.commit()
-    c=LiveCapture(AsyncMock(),'lesson','alice');c.stream_id='stream';c.mode='real';c.started=0
-    c.current_revisions['a']=1
-    assert c.capture_language()=='en'
-    await c.mark_ready()
-    with factory() as db:
-        ready=db.query(Event).filter_by(type='session.state').first()
-        assert ready.payload['target_language']=='en'
-        db.get(User,'alice').settings={'target_language':'ko','terms':TERMS};db.commit()
-    if incremental:
-        preview=c.ensure_preview()
-        clock=[0.];preview.clock=lambda:clock[0];preview.budget=PreviewBudget()
-        preview.update('a',1,'오늘 수업입니다.',0,1000)
-        clock[0]=3;preview.tick();await flush()
-        await preview.close()
-    else:
-        c.current_revisions['a']=1
-        await c.partial_translation('a',1,'오늘 수업입니다.',0,1000)
-    assert calls and calls[0]['target_lang']=='English'
-    assert calls[0]['terms']==[{'source':'기억','target':'memory'}]
-    assert c.ws.send_json.call_args.args[0]['target_language']=='en'
-    with factory() as db:assert db.query(SegmentRevision).count()==db.query(Chunk).count()==0
 
 
 def test_cache_digest_and_reuse_are_language_specific():
     from types import SimpleNamespace
-    cfg=preview_config();now=datetime.now(timezone.utc)
+    cfg=settings;now=datetime.now(timezone.utc)
     specs=[translation_spec(cfg,TERMS,c) for c in LANGUAGES]
     assert len({spec_digest(s) for s in specs})==14
     row=SimpleNamespace(text='hello',stream_id='s',sentence_id='a',source_revision=2)
     candidate={'complete':True,'text':row.text,'stream_id':'s','sentence_id':'a','source_revision':2,
         'translation':'你好','saved_at':now.isoformat(),'expires_at':(now+timedelta(seconds=30)).isoformat(),
         'spec_digest':spec_digest(translation_spec(cfg,TERMS,'zh-CN'))}
-    assert validated_reuse(candidate,row,translation_spec(cfg,TERMS,'zh-CN'),now)=='你好'
-    assert validated_reuse(candidate,row,translation_spec(cfg,TERMS,'en'),now) is None
+    assert validated_legacy_translation(candidate,row,translation_spec(cfg,TERMS,'zh-CN'),now)=='你好'
+    assert validated_legacy_translation(candidate,row,translation_spec(cfg,TERMS,'en'),now) is None
 
 
 def test_exports_use_session_language_not_latest_preference(client,factory):

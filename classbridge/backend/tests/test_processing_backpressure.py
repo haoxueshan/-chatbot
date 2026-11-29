@@ -34,9 +34,7 @@ async def test_backlog_stops_only_at_resource_hard_limit(factory,monkeypatch,pen
     finally:check.cancel();await asyncio.gather(check,return_exceptions=True)
 
 
-@pytest.mark.parametrize('incremental',[False,True])
-def test_deferred_index_resumes_and_formal_translation_stays_eligible(factory,monkeypatch,incremental):
-    monkeypatch.setattr(settings,'incremental_translation_enabled',incremental)
+def test_deferred_index_resumes_and_formal_translation_stays_eligible(factory,monkeypatch):
     with factory() as db:
         seed(db,mode='real');row=db.get(Session,'lesson');row.status='recording'
         for i in range(200):enqueue(db,'alice','index_segment',f'index:{i}',{},session_id='lesson')

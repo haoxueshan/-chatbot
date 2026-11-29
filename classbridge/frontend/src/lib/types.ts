@@ -21,22 +21,18 @@ export interface User {
   username: string;
 }
 export type SourceStatus = "partial" | "final" | "interrupted" | "retired";
-export type TranslationStatus = "pending" | "partial" | "final" | "failed";
+export type TranslationStatus = "pending" | "translating" | "final" | "failed";
 export interface SourceState {
   sentence_id: string;
   stream_id: string;
   text: string;
   revision: number;
-  text_revision?: number; // last actual source text change, not timestamp-only revision
   status: SourceStatus;
   start_ms: number;
   end_ms: number;
   end_time_state?: "confirmed" | "provisional" | "unknown";
   mode: Mode;
   source_event_seq?: number;
-  stable_preview?: string;
-  unstable_tail?: string;
-  hypothesis_revision?: number;
   previous_partial?: { text: string; revision: number }; // one bounded diagnostic, never evidence
   speaker?: string | null;
   provenance?: string;
@@ -51,17 +47,8 @@ export interface TranslationSnapshot {
   revision: number;
   status: TranslationStatus;
   translation_event_seq?: number;
-  preview_source_text?: string;
-  preview_request_id?: number;
-  preview_complete?: boolean;
-  preview_validated?: boolean; // input was full source or its server-verified stable prefix
-  preview_invalidated?: boolean; // sticky for this request, even if ASR later reverts
   error?: string;
   latency?: Segment["latency"];
-}
-export interface TranslationState extends TranslationSnapshot {
-  fallback_preview?: TranslationSnapshot; // one flat completed snapshot, never another fallback
-  visible_request_id?: number; // bounded display latch for the current request
 }
 export interface Segment {
   target_language?: TargetLanguage;
@@ -82,12 +69,6 @@ export interface Segment {
   mode: Mode;
   source_final?: boolean;
   translation_final?: boolean;
-  stable_preview?: string;
-  unstable_tail?: string;
-  hypothesis_revision?: number;
-  preview_source_text?: string;
-  preview_request_id?: number;
-  preview_complete?: boolean;
   source_event_seq?: number;
   translation_event_seq?: number;
   speaker?: string | null;

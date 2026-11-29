@@ -22,6 +22,10 @@ export interface CaptureHealth {
   event_loop_lag_ms?: number;
   event_loop_lag_p95_ms?: number;
   pending_processing_tasks?: number;
+  translation_pending_tasks?: number;
+  translation_running_tasks?: number;
+  translation_completed_tasks?: number;
+  translation_failed_tasks?: number;
   processing_state?: string;
   first_failure_code?: string | null;
   recognition_stall_suspected?: boolean;
@@ -72,7 +76,8 @@ export interface FailureDetails {
   outstanding_audio_ms?: number | null; server_queue_max_ms?: number | null;
 }
 
-const numericDiagnostics = ["outstanding_audio_ms", "peak_outstanding_audio_ms", "server_queue_max_ms",
+const numericDiagnostics = [
+  "translation_pending_tasks","translation_running_tasks","translation_completed_tasks","translation_failed_tasks","outstanding_audio_ms", "peak_outstanding_audio_ms", "server_queue_max_ms",
   "server_queue_warning_ms", "server_queue_high_water_ms", "archive_queue_max_ms",
   "receive_bytes_per_second_5s", "accept_bytes_per_second_5s", "send_bytes_per_second_5s",
   "backlog_growth_ms_per_second", "estimated_time_to_overflow_ms", "queued_audio_ms",

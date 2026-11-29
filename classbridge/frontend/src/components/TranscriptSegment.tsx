@@ -37,30 +37,16 @@ export const TranscriptSegment = memo(function TranscriptSegment({
       </div>
       {(showOriginal || s.source_status === "interrupted") && (
         <p className="source-text" lang="und">
-          {!s.source_final && s.stable_preview !== undefined ? <>
-            <span className="stable-source-preview" title={t("transcript.stable")}>{s.stable_preview}</span>
-            <span className="unstable-source-tail" title={t("transcript.unstable")}>{s.unstable_tail}</span>
-          </> : s.text || t("transcript.wait")}
+          {s.text || t("transcript.wait")}
         </p>
       )}
-      <p lang={target} dir={translationDirection(target)}
-         className={`translation-text ${!s.translation_final ? "temporary" : ""}`} style={{ fontSize }}>
-        {s.source_status === "interrupted" ? t("translation.unconfirmed") : s.translation ||
-          (s.translation_status === "failed" ? t("translation.failed") : (
-            <span className="translation-waiting">
-              <span className="typing-dots">•••</span> {t("translation.wait", { language: targetLabel })}
-            </span>
-          ))}
-      </p>
-      {s.translation && s.translation_status === "failed" &&
-        <small className="temporary-label" role="status">{t("translation.updateFailed")}</small>}
-      {s.translation_final && <small className="translation-status">{t("translation.done", { language: targetLabel })}</small>}
-      {s.translation && !s.translation_final && s.translation_status !== "failed" && (
-        <small className="temporary-label">
-          {s.source_final ? t("translation.temporary", { language: targetLabel }) :
-            s.preview_source_text ? t("translation.preview") : t("translation.revisable")}
-        </small>
+      {s.source_final && (
+        <p lang={target} dir={translationDirection(target)} className="translation-text" style={{ fontSize }}>
+          {s.translation_final ? s.translation : s.translation_status === "failed" ? t("translation.failed") :
+            t(s.translation_status === "translating" ? "translation.running" : "translation.wait", { language: targetLabel })}
+        </p>
       )}
+      {s.translation_final && <small className="translation-status">{t("translation.done", { language: targetLabel })}</small>}
       {correctionButton}
     </article>
   );

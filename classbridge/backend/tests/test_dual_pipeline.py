@@ -26,36 +26,8 @@ def asr(text='오늘은 인공지능을 공부합니다.', final=False, sid='1')
     return {'sentence_id':sid,'text':text,'start_ms':100,'end_ms':800,'final':final}
 
 
-async def close_preview(c):
-    if c.preview:await c.preview.close()
-    for t in c.translation_tasks.values():t.cancel()
-    await asyncio.gather(*c.translation_tasks.values(),return_exceptions=True)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize('incremental',[False,True])
-async def test_blocked_mt_never_blocks_next_source_or_final(factory,monkeypatch,incremental):
-    monkeypatch.setattr(settings,'incremental_translation_enabled',incremental)
-    monkeypatch.setattr(settings,'preview_max_wait_seconds',0)
-    from app.services.incremental_translation import PreviewBudget
-    monkeypatch.setattr('app.services.incremental_translation.preview_budget',PreviewBudget())
-    entered=asyncio.Event();release=asyncio.Event()
-    async def blocked(*args,**kwargs):
-        entered.set();await release.wait();yield 'later'
-    monkeypatch.setattr(AliyunProvider,'translate_stream',blocked)
-    c=capture(factory)
-    try:
-        await c.consume(asr())
-        await asyncio.wait_for(entered.wait(),1)
-        await asyncio.wait_for(c.consume(asr('다음 원문입니다.',sid='2')),1)
-        assert c.ws.send_json.call_args.args[0]['text']=='다음 원문입니다.'
-        await asyncio.wait_for(c.consume(asr(final=True)),1)
-        assert 'stream:1' in c.finalized and not release.is_set()
-        with factory() as db:
-            assert db.query(SegmentRevision).one().text==asr()['text']
-            assert db.query(Translation).count()==0
-            assert {t.kind for t in db.query(ProcessingTask)}=={'translate','index_segment'}
-    finally:await close_preview(c)
 
 
 @pytest.mark.asyncio
@@ -92,10 +64,8 @@ async def test_none_result_is_not_false_success_but_verified_idempotence_is(fact
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('incremental',[False,True])
 @pytest.mark.parametrize('ending',['normal_final','unfinished','network_failure'])
-async def test_drain_persists_unfinished_before_stopped_without_formal_evidence(factory,monkeypatch,incremental,ending):
-    monkeypatch.setattr(settings,'incremental_translation_enabled',incremental)
+async def test_drain_persists_unfinished_before_stopped_without_formal_evidence(factory,monkeypatch,ending):
     c=capture(factory)
     async def provider(self,audio,**kwargs):
         await kwargs['on_ready']()
@@ -193,7 +163,6 @@ async def test_cleanup_storage_failure_reports_without_fake_stopped(factory,monk
 
 @pytest.mark.asyncio
 async def test_pending_tracking_bound_and_last_revision_not_longest(factory,monkeypatch):
-    monkeypatch.setattr(settings,'incremental_translation_enabled',False)
     c=capture(factory)
     await c.consume(asr('긴 미완성 원문'))
     await c.consume(asr('짧은 원문'))
@@ -216,9 +185,7 @@ async def test_evicted_final_identity_still_rejects_late_partial_and_duplicate(f
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('incremental',[False,True])
-async def test_user_stop_waits_for_provider_final_before_interrupted_cleanup(factory,monkeypatch,incremental):
-    monkeypatch.setattr(settings,'incremental_translation_enabled',incremental)
+async def test_user_stop_waits_for_provider_final_before_interrupted_cleanup(factory,monkeypatch):
     c=capture(factory);partial_seen=asyncio.Event()
     async def provider(self,audio,**kwargs):
         await kwargs['on_ready']();yield asr('미완성')

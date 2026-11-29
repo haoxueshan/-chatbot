@@ -20,6 +20,6 @@ export function captureLifecycle(flags: { active: boolean; preparing: boolean; f
 
 export function finalizationLabel(health?: CaptureHealth): string {
   const phase = health?.finalization_phase;
-  return phase && ["AUDIO_DRAIN","PROVIDER_FINISH","SOURCE_COMMIT","TRANSLATION_HANDOFF",
+  return phase && ["AUDIO_DRAIN","PROVIDER_FINISH","SOURCE_COMMIT",
     "ARCHIVE_COMMIT","CLEANUP","DONE"].includes(phase) ? phase : "PENDING";
 }

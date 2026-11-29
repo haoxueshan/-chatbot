@@ -46,12 +46,8 @@ class LiveCapture:
         self.ws=ws;self.session_id=session_id;self.user_id=user_id
         self.queue=asyncio.Queue(maxsize=4096)
         self.stream_id=None;self.mode=None;self.offset=0;self.started=0;self.task=None
-        self.stopping=False;self.reset_source_state();self.translation_tasks={}
-        self.last_translation={};self.audio_file=None;self.audio_path=None;self.audio_id=None;self.audio_bytes=0
-        self.legacy_inputs={}
-        self.final_translations={}
-        self.translation_metrics=dict.fromkeys(('asr_partial_events','asr_final_events','translation_preview_requests',
-            'translation_preview_completed','translation_preview_cancelled','translation_preview_failed','duplicate_mt_suppressed'),0)
+        self.stopping=False;self.reset_source_state()
+        self.audio_file=None;self.audio_path=None;self.audio_id=None;self.audio_bytes=0
         self.send_lock=asyncio.Lock()
         self.last_backlog_check=0;self.capture_ended=None;self.queued_bytes=0
         self.ready=False;self.request_id=None;self.captured_before=0
@@ -62,18 +58,16 @@ class LiveCapture:
         self.asr_acoustic_profile='far'
         self.asr_enhancement={}
         self.ledger=AudioByteLedger();self.last_audio_at=None;self.level_window=deque(maxlen=50)
-        self.preview=None
         self.target_language=None
         self.audio_queue_peak=0
         self.delivery=None;self.delivery_pending={};self.delivery_wakeup=asyncio.Event();self.delivery_failed=None
         self.archive_queue=deque();self.archive_bytes=0
-        self.preview_terms=None
         self.dispatch_started=asyncio.Event()
         self.ready_transition=None
         self.prepared_start=None
         self.database_lock=asyncio.Lock()
         self.queued_frames=0
-        self.subtitle_send_wait_ms=0;self.pending_processing_tasks=0
+        self.subtitle_send_wait_ms=0;self.pending_processing_tasks=0;self.translation_task_counts={}
         self.audio_runtime=settings.audio_runtime()
         self.buffers_released=False;self.stop_announced=False
         self.finalization_phase=None
@@ -144,7 +138,6 @@ class LiveCapture:
         changed=self.pressure.observe(sample,self.audio_runtime,stamp,rejected=rejected)
         self.pressure_reason=pressure_reasons({**self.audio_runtime,**sample})
         set_optional_deferred(self.session_id,self.stream_id,self.pressure.defer_optional,owner=self)
-        if self.preview:self.preview.admission_interval_seconds=self.pressure.preview_interval_seconds
         if changed:self.health_wakeup.set()
 
     def enter_phase(self, phase):
@@ -161,36 +154,6 @@ class LiveCapture:
                 row=db.get(Session,self.session_id)
                 self.target_language=target_code(row.target_language) if row else 'zh-CN'
         return self.target_language
-
-    def ensure_preview(self):
-        if not settings.incremental_translation_enabled or self.mode!='real':return None
-        if self.preview is None:
-            from app.providers.aliyun import AliyunProvider
-            from app.services.incremental_translation import IncrementalTranslator, translation_spec
-            terms=self.preview_terms
-            if terms is None:
-                with SessionLocal() as db:
-                    user=db.get(User,self.user_id)
-                    terms=(user.settings or {}).get('terms',[]) if user else []
-            self.preview=IncrementalTranslator(settings,self.stream_id,translation_spec(settings,terms,self.capture_language()),
-                AliyunProvider(),self.publish_preview)
-        return self.preview
-
-    async def publish_preview(self,sid,revision,start,end,translated,metadata):
-        if self.current_revisions.get(sid)!=revision:return
-        if self.stopping and sid in self.finalized:return # drain MT to durable snapshot even after browser stop
-        first_at=metadata.pop('preview_first_at')
-        latency={key:metadata.pop(key) for key in ('preview_model_first_ms','preview_model_final_ms')}
-        latency['preview_first_ms']=max(0,int((first_at-self.started)*1000)-(start-self.offset))
-        latency['preview_clock']='server_estimate_from_source_audio_start'
-        await self.transient('translation.partial',sentence_id=sid,source_revision=revision,translation_revision=revision,
-            start_ms=start,end_ms=end,translation=translated,status='partial',latency=latency,**metadata)
-
-    async def preview_loop(self):
-        while True:
-            await asyncio.sleep(.1)
-            if self.preview and not self.stopping:self.preview.tick()
-            elif not self.stopping and not settings.incremental_translation_enabled:self.tick_legacy()
 
     async def send(self,payload):
         async def locked_send():
@@ -211,7 +174,7 @@ class LiveCapture:
     async def transient(self,event_type,**fields):
         payload={'type':event_type,'event_id':uid(),'event_seq':0,'session_id':self.session_id,
           'stream_id':self.stream_id,'mode':self.mode,'target_language':self.capture_language(),**fields}
-        if self.delivery is not None and event_type in ('transcript.partial','translation.partial','capture.health'):
+        if self.delivery is not None and event_type in ('transcript.partial','capture.health'):
             # Full replaceable UI snapshots only. Source revisions/unconfirmed
             # recovery are already maintained independently by consume().
             key=(event_type,fields.get('sentence_id'))
@@ -222,7 +185,7 @@ class LiveCapture:
             self.delivery_wakeup.set()
         else:await self.send(payload)
 
-    async def deliver_previews(self):
+    async def deliver_transient(self):
         from app.providers.errors import ProviderError
         try:
             while True:
@@ -253,11 +216,19 @@ class LiveCapture:
                 with SessionLocal() as db:
                     row=db.get(Session,self.session_id)
                     allowed=bool(row and row.user_id==self.user_id and row.active_stream_id==self.stream_id and row.status=='recording')
-                    pending=db.query(ProcessingTask).filter(ProcessingTask.session_id==self.session_id,ProcessingTask.status.in_(['pending','retry','running'])).count()
-                    return allowed,pending
-            allowed,pending=await blocking_call(check)
+                    from sqlalchemy import func
+                    counts=db.query(ProcessingTask.kind,ProcessingTask.status,func.count()).filter(
+                        ProcessingTask.session_id==self.session_id).group_by(ProcessingTask.kind,ProcessingTask.status).all()
+                    pending=sum(count for kind,status,count in counts if kind!='translate' and status in ('pending','retry','running'))
+                    translation={status:count for kind,status,count in counts if kind=='translate'}
+                    return allowed,pending,translation
+            allowed,pending,translation=await blocking_call(check)
             if self.stopping:continue
             self.pending_processing_tasks=pending
+            self.translation_task_counts={
+                'translation_pending_tasks':translation.get('pending',0)+translation.get('retry',0),
+                **{f'translation_{status}_tasks':translation.get(status,0) for status in ('running','completed','failed')},
+            }
             from app.providers.errors import ProviderError
             if not allowed:raise ProviderError('capture_state_changed','会话已停止或采集权限状态发生变化。')
             if pending>=settings.processing_backlog_hard_limit:
@@ -413,17 +384,14 @@ class LiveCapture:
         self.source_commit_active=False
         self.confirmed_missing_pcm_bytes=0
         self.archived_pcm_bytes=0
-        self.subtitle_send_wait_ms=0;self.pending_processing_tasks=0
+        self.subtitle_send_wait_ms=0;self.pending_processing_tasks=0;self.translation_task_counts={}
         self.last_audio_at=None;self.level_window.clear()
-        self.preview=None
         self.capture_ended=None;self.last_backlog_check=0
         self.queue=asyncio.Queue(maxsize=4096)
         self.queued_bytes=0;self.queued_frames=0;self.audio_queue_peak=0
         self.archive_queue.clear();self.archive_bytes=0
-        self.delivery_pending.clear();self.delivery_failed=None;self.preview_terms=None
-        self.reset_source_state();self.last_translation={}
-        self.legacy_inputs.clear()
-        self.translation_metrics=dict.fromkeys(self.translation_metrics,0)
+        self.delivery_pending.clear();self.delivery_failed=None
+        self.reset_source_state()
         self.audio_id=None;self.audio_bytes=0
 
     async def mark_ready(self):
@@ -585,6 +553,7 @@ class LiveCapture:
                 'confirmed_missing_pcm_bytes':self.confirmed_missing_pcm_bytes,
                 'capture_state':'STOPPING' if self.stopping else 'CAPTURING' if self.ready else 'PREPARING',
                 'asr_state':'FAILED' if self.failure_reported else 'DRAINING' if self.stopping else 'DEGRADED' if self.outstanding_bytes()/32>=self.audio_runtime['server_queue_high_water_ms'] else 'STREAMING' if self.ready else 'CONNECTING',
+                **self.translation_task_counts,
                 'processing_state':buffering_state(self.pending_processing_tasks,settings.processing_backlog_warning,
                     settings.processing_backlog_degraded,settings.processing_backlog_hard_limit),
                 **{key:self.asr_metrics.get(key,0) for key in ('asr_result_queue_size','asr_result_queue_peak',
@@ -600,12 +569,6 @@ class LiveCapture:
                 **{key:self.asr_metrics.get(key,0) for key in ('unknown_provider_events','empty_final_events','empty_partial_events','final_conflicts')},
                 'audio_queue_peak_ms':self.audio_queue_peak/PCM_BYTES_PER_MS,
                 'archive_queue_ms':self.archive_bytes/PCM_BYTES_PER_MS,
-                'preview_metrics':{**self.translation_metrics,**({**self.preview.metrics,
-                    'translation_preview_requests':self.preview.metrics['requests'],
-                    'translation_preview_completed':self.preview.metrics['completed'],
-                    'translation_preview_cancelled':self.preview.metrics['cancelled'],
-                    'translation_preview_failed':self.preview.metrics['failed'],
-                    'stable_rollbacks':self.preview.prefix.rollbacks} if self.preview else {})},
                 'received_audio_ms':self.received_audio_ms,
                 'last_audio_age_ms':int((stamp-self.last_audio_at)*1000) if self.last_audio_at is not None else None,
                 'input_dbfs':round(20*math.log10(max(rms,1)/32768),1),
@@ -686,7 +649,7 @@ class LiveCapture:
         drain_timeout=max(settings.model_timeout_seconds,settings.asr_finish_timeout_seconds or settings.model_timeout_seconds)+5
         try:await asyncio.wait_for(asyncio.shield(self.task),timeout=drain_timeout)
         except asyncio.TimeoutError:
-            if self.finalization_phase in ('CLEANUP','TRANSLATION_HANDOFF','ARCHIVE_COMMIT','SOURCE_COMMIT'):
+            if self.finalization_phase in ('CLEANUP','ARCHIVE_COMMIT','SOURCE_COMMIT'):
                 # The caller's deadline does not revoke the finalizer's ownership.
                 # run() still publishes the terminal state after the actual commit.
                 logger.warning('capture_stop_wait_elapsed session_id=%s stream_id=%s phase=%s',
@@ -717,131 +680,6 @@ class LiveCapture:
             self.queued_frames=max(0,self.queued_frames-1)
             yield item
 
-    def update_legacy(self,sid,revision,text,start,end):
-        from app.services.incremental_translation import Sentence
-        stamp=time.monotonic()
-        entry=self.legacy_inputs.get(sid)
-        if entry is None:
-            entry=Sentence(text,revision,start,end,stamp,stamp);self.legacy_inputs[sid]=entry
-        if text!=entry.text:entry.changed_at=stamp
-        from app.services.stable_prefix import preview_compatible
-        if entry.requested_text and not preview_compatible(text,entry.requested_text):
-            entry.request_id+=1;entry.requested_text=''
-            task=self.translation_tasks.get(sid)
-            if task and not task.done():
-                task.cancel();self.translation_metrics['translation_preview_cancelled']+=1
-        entry.text=text;entry.revision=revision;entry.start_ms=start;entry.end_ms=end;entry.updated_at=stamp
-        self.tick_legacy()
-
-    def tick_legacy(self):
-        import hashlib
-        from app.services.incremental_translation import preview_budget,worth_refresh
-        from app.services.stable_prefix import complete_expression,preview_input_key
-        self.translation_tasks={sid:t for sid,t in self.translation_tasks.items() if not t.done()}
-        stamp=time.monotonic()
-        interval=self.pressure.preview_interval_seconds
-        if interval is None:return
-        for sid,entry in self.legacy_inputs.items():
-            if self.stopping or sid in self.finalized:continue
-            if stamp-entry.updated_at>settings.preview_ttl_seconds:continue
-            text=entry.text
-            if not text or len(text)>settings.preview_max_chars or len(entry.attempted)>=64:continue
-            digest=hashlib.sha256(preview_input_key(text).encode()).hexdigest()
-            if digest in entry.attempted:
-                self.translation_metrics['duplicate_mt_suppressed']+=1;continue
-            if sid in self.translation_tasks or len(self.translation_tasks)>=2:continue
-            if stamp-entry.last_request_at<max(settings.preview_interval_seconds,interval):continue
-            quiet=stamp-(entry.changed_at if entry.changed_at is not None else entry.first_at)
-            short_ready=complete_expression(text) and quiet>=max(.35,settings.preview_min_stable_seconds)
-            if not entry.requested_text and len(text)<12 and not short_ready and stamp-entry.first_at<settings.preview_max_wait_seconds:continue
-            if entry.requested_text and not worth_refresh(entry.requested_text,text,stamp-entry.last_request_at,settings):continue
-            if not preview_budget.acquire(stamp,2,settings.preview_calls_per_minute):continue
-            entry.request_id+=1;entry.last_request_at=stamp;entry.requested_text=text;entry.attempted.add(digest)
-            self.last_translation[sid]=stamp
-            self.translation_metrics['translation_preview_requests']+=1
-            task=asyncio.create_task(self.partial_translation(sid,entry.revision,text,entry.start_ms,entry.end_ms,entry,entry.request_id))
-            self.translation_tasks[sid]=task
-            entry.task=task
-            task.add_done_callback(lambda _:preview_budget.release())
-
-    async def partial_translation(self,sentence_id,revision,text,start_ms,end_ms,entry=None,request_id=None):
-        try:
-            from app.providers.aliyun import AliyunProvider
-            provider=AliyunProvider()
-            translated=''
-            def load_terms():
-                with SessionLocal() as db:return (db.get(User,self.user_id).settings or {}).get('terms',[])
-            terms=await blocking_call(load_terms)
-            from app.services.translation_languages import translation_terms,target_name
-            language=self.capture_language()
-            from app.services.incremental_translation import translation_spec,spec_digest,bounded_translation
-            from app.services.stable_prefix import preview_compatible
-            digest=spec_digest(translation_spec(settings,terms,language))
-            last_emit=float('-inf');last_text=''
-            def valid():
-                if sentence_id in self.finalized and not (entry and entry.final_revision==self.current_revisions.get(sentence_id)):return False
-                return (self.legacy_inputs.get(sentence_id) is entry and entry.request_id==request_id and preview_compatible(entry.text,text)) if entry else self.current_revisions.get(sentence_id)==revision
-            async def publish(complete=False):
-                nonlocal last_emit,last_text
-                if self.stopping and sentence_id in self.finalized:return
-                if not valid() or not translated or (translated==last_text and not complete):return
-                current=entry.revision if entry else revision
-                if entry and entry.first_output_at is None:entry.first_output_at=time.monotonic()
-                await self.transient('translation.partial',sentence_id=sentence_id,source_revision=current,translation_revision=current,
-                    start_ms=entry.start_ms if entry else start_ms,end_ms=entry.end_ms if entry else end_ms,translation=translated,status='partial',
-                    **({'preview_source_text':text,'preview_request_id':request_id,'preview_complete':complete} if entry else {}))
-                last_emit=time.monotonic();last_text=translated
-            async for delta in bounded_translation(provider,text,settings,terms=translation_terms(terms,language),target_lang=target_name(language),require_complete=True):
-                if not valid():return
-                if not delta:continue
-                translated+=delta
-                if len(translated)>settings.preview_max_chars*4:return
-                if time.monotonic()-last_emit>=settings.translation_emit_seconds:await publish()
-            if entry and valid() and translated.strip():
-                entry.completed={'text':text,'translation':translated,'spec_digest':digest,'stream_id':self.stream_id,
-                    'sentence_id':sentence_id,'completed_at':time.monotonic(),'complete':True}
-                self.translation_metrics['translation_preview_completed']+=1
-            await publish(complete=True)
-        except asyncio.CancelledError:raise
-        except Exception:
-            # Final translation task separately reports failures durably. Partial attempts are optional and bounded.
-            self.translation_metrics['translation_preview_failed']+=1
-            return
-
-    async def finish_final_translation(self,sid,revision,text,entry,lease):
-        """Bounded coordinator; never awaited by consume() or the audio sender."""
-        from app.services.incremental_translation import reuse_candidate
-        from app.services.translation_dispatch import finish_handoff
-        request_id=lease['request_id']
-        try:
-            await asyncio.wait_for(asyncio.shield(entry.task),min(settings.model_timeout_seconds,settings.preview_ttl_seconds))
-            stamp=self.preview.clock() if self.preview else time.monotonic()
-            candidate=reuse_candidate(entry,text,revision,settings,stamp=stamp)
-            def store():
-                with SessionLocal() as db:
-                    source=db.query(SegmentRevision).filter_by(session_id=self.session_id,stream_id=self.stream_id,
-                        sentence_id=sid,source_revision=revision).first()
-                    if not source:return
-                    task=db.query(ProcessingTask).filter_by(idempotency_key=f'translate:{source.id}').first()
-                    if task:finish_handoff(db,task.id,request_id,candidate)
-            await self.write_database(store)
-        except (asyncio.TimeoutError,asyncio.CancelledError):
-            # No proof of completion: retain the durable lease for conservative
-            # recovery, never automatically resubmit an uncertain paid request.
-            entry.task.cancel()
-            raise
-        except Exception as exc:
-            logger.warning('translation_handoff_failed session_id=%s stream_id=%s code=%s',self.session_id,self.stream_id,type(exc).__name__)
-        finally:
-            if entry.final_revision==revision:
-                if self.preview and self.preview.sentences.get(sid) is entry:self.preview.finalize(sid)
-                elif self.legacy_inputs.get(sid) is entry:self.legacy_inputs.pop(sid,None)
-
-    async def drain_final_translations(self):
-        if self.final_translations:
-            await asyncio.gather(*list(self.final_translations.values()),return_exceptions=True)
-        self.final_translations.clear()
-
     def reset_source_state(self):
         from app.services.transcript_state import HypothesisStore
         self.hypotheses=HypothesisStore()
@@ -854,7 +692,7 @@ class LiveCapture:
         self.first_seen=self.hypotheses.first_seen
 
     def trim_source_cache(self):
-        for sid in self.hypotheses.trim():self.last_translation.pop(sid,None)
+        self.hypotheses.trim()
 
     async def consume(self,event):
         from app.services.transcript_processor import normalize_update,lookup_transcript,persist_final_update
@@ -863,7 +701,6 @@ class LiveCapture:
         if update is None or not update.text:return
         sid,text,final,start,end = update.sentence_id,update.text,update.final,update.start_ms,update.end_ms
         self.asr_metrics['last_final_monotonic' if final else 'last_partial_monotonic']=time.monotonic()
-        self.translation_metrics['asr_final_events' if final else 'asr_partial_events']+=1
         from app.services.transcript_state import Decision
         allow_revision=getattr(self.asr_provider,'supports_final_revisions',True)
         decision=self.hypotheses.assess(update,allow_final_revision=allow_revision)
@@ -892,32 +729,12 @@ class LiveCapture:
         revision=self.current_revisions.get(sid,0)+1
         stamp=time.monotonic();self.first_seen.setdefault(sid,stamp)
         if final:
-            preview_entry=self.preview.sentences.get(sid) if self.preview else self.legacy_inputs.get(sid)
-            from app.services.incremental_translation import reuse_candidate
-            candidate=reuse_candidate(preview_entry,text,revision,settings,
-                stamp=self.preview.clock() if self.preview else time.monotonic()) if preview_entry else None
-            lease=None
-            if (candidate is None and preview_entry and preview_entry.requested_text==text and
-                preview_entry.task and not preview_entry.task.done()):
-                preview_entry.final_revision=revision
-                preview_entry.text=text;preview_entry.revision=revision;preview_entry.start_ms=start;preview_entry.end_ms=end
-                lease={'request_id':preview_entry.request_id,'deadline':(datetime.now(timezone.utc)+timedelta(
-                    seconds=min(settings.model_timeout_seconds,settings.preview_ttl_seconds)+2)).isoformat()}
-            else:
-                if self.preview:self.preview.finalize(sid)
-                else:
-                    self.legacy_inputs.pop(sid,None)
-                    if sid in self.translation_tasks:self.translation_tasks[sid].cancel()
-            preview_latency={}
-            if preview_entry and preview_entry.first_output_at is not None:
-                preview_latency={'preview_first_ms':max(0,int((preview_entry.first_output_at-self.started)*1000)-int(event.get('start_ms') or 0)),
-                    'preview_clock':'server_estimate_from_source_audio_start'}
             try:
                 def persist_final():
                     with SessionLocal() as db:
                         return persist_final_update(db,self.session_id,self.stream_id,update,revision,save=save_final,
                             latency={'source_first_ms':max(0,int((self.first_seen[sid]-self.started)*1000)-int(event.get('start_ms') or 0)),
-                                     'source_final_ms':max(0,int((stamp-self.started)*1000)-int(event.get('end_ms') or 0)),**preview_latency},preview_candidate=candidate,preview_handoff=lease)
+                                     'source_final_ms':max(0,int((stamp-self.started)*1000)-int(event.get('end_ms') or 0))})
                 commit_at=time.monotonic()
                 self.source_commit_active=True
                 if self.stopping:self.health_wakeup.set()
@@ -933,36 +750,14 @@ class LiveCapture:
             self.hypotheses.commit_final(update,revision)
             if persistence == 'committed':
                 self.asr_metrics['asr_final_committed']=self.asr_metrics.get('asr_final_committed',0)+1
-            if lease and len(self.final_translations)<settings.preview_max_sentences:
-                key=(sid,revision)
-                task=asyncio.create_task(self.finish_final_translation(sid,revision,text,preview_entry,lease))
-                self.final_translations[key]=task
-                def finished(task,key=key):
-                    self.final_translations.pop(key,None)
-                    if not task.cancelled():task.exception() # retrieve timeout; durable lease records uncertainty
-                task.add_done_callback(finished)
-            elif lease:
-                # Bound coordination memory; leave an uncertain durable outcome
-                # rather than cancel and silently launch identical paid work.
-                preview_entry.task.cancel()
             self.trim_source_cache()
         else:
             self.hypotheses.check_partial_capacity(sid)
             self.current_revisions[sid]=revision;self.last_results[sid]=result
             self.unconfirmed[sid]={'sentence_id':sid,'source_revision':revision,'text':text,
                 'start_ms':start,'end_ms':end,'end_time_state':update.end_state,'last_received_at':datetime.now(timezone.utc).isoformat()}
-            self.translation_tasks={sid:t for sid,t in self.translation_tasks.items() if not t.done()}
-            preview=self.ensure_preview()
-            fields={}
-            if preview:
-                state=preview.update(sid,revision,text,start,end)
-                fields={'stable_preview':state.stable_preview,'unstable_tail':state.unstable_tail,
-                    'hypothesis_revision':state.hypothesis_revision}
             await self.transient('transcript.partial',sentence_id=sid,source_revision=revision,translation_revision=0,start_ms=start,end_ms=max(start,end),text=text,status='partial',end_time_state=update.end_state,
-                latency={'source_first_ms':max(0,int((self.first_seen[sid]-self.started)*1000)-int(event.get('start_ms') or 0))},**fields)
-            if preview:
-                preview.tick()
-            else:self.update_legacy(sid,revision,text,start,end)
+                latency={'source_first_ms':max(0,int((self.first_seen[sid]-self.started)*1000)-int(event.get('start_ms') or 0))})
 
     async def demo(self):
         for i,(original,translation) in enumerate(DEMO_SENTENCES):
@@ -970,9 +765,7 @@ class LiveCapture:
             sid=f'{self.stream_id}:{i}';start=self.offset+i*7000;end=start+6200
             self.unconfirmed[sid]={'sentence_id':sid,'source_revision':1,'text':original[:len(original)//2],'start_ms':start,'end_ms':end,'last_received_at':datetime.now(timezone.utc).isoformat()}
             await self.transient('transcript.partial',sentence_id=sid,source_revision=1,translation_revision=0,start_ms=start,end_ms=end,text=original[:len(original)//2],status='partial')
-            await asyncio.sleep(.65)
-            await self.transient('translation.partial',sentence_id=sid,source_revision=1,translation_revision=1,start_ms=start,end_ms=end,translation=translation[:len(translation)//2],status='partial')
-            await asyncio.sleep(.65)
+            await asyncio.sleep(1.3)
             with SessionLocal() as db:
                 save_final(db,self.session_id,self.stream_id,sid,2,original,start,end,translation=translation,
                   latency={'source_first_ms':0,'source_final_ms':650,'translation_first_ms':650,'translation_final_ms':1300,'synthetic':True})
@@ -983,10 +776,9 @@ class LiveCapture:
         self.capture_language()
         periodic=asyncio.create_task(self.periodic_summary())
         health=asyncio.create_task(self.report_health())
-        preview_timer=asyncio.create_task(self.preview_loop()) if self.mode=='real' else None
         maintenance=asyncio.create_task(self.maintain_capture()) if self.mode=='real' else None
         archive=asyncio.create_task(self.archive_audio()) if self.mode=='real' else None
-        self.delivery=asyncio.create_task(self.deliver_previews()) if self.mode=='real' else None
+        self.delivery=asyncio.create_task(self.deliver_transient()) if self.mode=='real' else None
         processing=None
         try:
             if self.mode=='demo':
@@ -1001,7 +793,6 @@ class LiveCapture:
                         self.capture_preferences=dict((user.settings or {}) if user else {})
                     self.effective_asr=resolve_effective_asr_config(settings,self.asr_snapshot,self.capture_preferences)
                 preferences=self.capture_preferences
-                self.preview_terms=preferences.get('terms',[])
                 effective=self.effective_asr
                 self.asr_enhancement={'hotword_count':len(effective.vocabulary),'weight':effective.vocabulary_weight,'context_chars':len(effective.context)}
                 self.asr_language_mode=preferences.get('asr_language_mode','auto')
@@ -1020,14 +811,14 @@ class LiveCapture:
                             ordered=sorted(consume_samples)
                             self.asr_metrics['asr_result_consume_p95_ms']=round(ordered[min(len(ordered)-1,int(len(ordered)*.95))],2)
                 processing=asyncio.create_task(recognize())
-                workers=[t for t in (periodic,health,preview_timer,maintenance,archive,self.delivery) if t]
+                workers=[t for t in (periodic,health,maintenance,archive,self.delivery) if t]
                 done,_=await asyncio.wait([processing,*workers],return_when=asyncio.FIRST_COMPLETED)
                 failed=next((t for t in workers if t in done),None)
                 if failed:
                     from app.providers.errors import ProviderError
                     error=failed.exception() or ProviderError('capture_worker_failed','采集维护任务意外结束。')
                     # Stop admission, but let accepted PCM and official ASR finals
-                    # drain even when browser preview delivery/storage failed.
+                    # drain even when browser subtitle delivery/storage failed.
                     self.signal_stop()
                     await self.fail(error.code if isinstance(error,ProviderError) else 'capture_worker_failed',
                                     error.message if isinstance(error,ProviderError) else '采集维护失败，已停止采集。')
@@ -1053,16 +844,6 @@ class LiveCapture:
             await asyncio.gather(*children,return_exceptions=True)
             periodic.cancel()
             await asyncio.gather(periodic,return_exceptions=True)
-            if preview_timer:
-                preview_timer.cancel()
-                await asyncio.gather(preview_timer,return_exceptions=True)
-            self.enter_phase('TRANSLATION_HANDOFF')
-            await self.drain_final_translations()
-            if self.preview:await self.preview.close()
-            for t in self.translation_tasks.values():t.cancel()
-            await asyncio.gather(*self.translation_tasks.values(),return_exceptions=True)
-            self.translation_tasks.clear()
-            self.legacy_inputs.clear()
             if self.audio_file:
                 self.enter_phase('ARCHIVE_COMMIT')
                 self.archive_state='COMMITTING'
@@ -1241,10 +1022,11 @@ async def websocket_session(ws:WebSocket,session_id:str,after_seq:int=0):
         while True:
             def read_events():
                 with SessionLocal() as db:
-                    events=db.query(Event).filter(Event.session_id==session_id,Event.event_seq>seq).order_by(Event.event_seq).limit(500).all()
-                    return [(e.event_seq,e.type,e.payload) for e in events]
-            for number,event_type,payload in await blocking_call(read_events):
-                if event_type!=RETIRED_EVENT_TYPE:await capture.send_persisted(payload)
+                    events=db.query(Event).filter(Event.session_id==session_id,Event.event_seq>seq,
+                        Event.type.notin_([RETIRED_EVENT_TYPE,'translation.partial'])).order_by(Event.event_seq).limit(500).all()
+                    return [(e.event_seq,e.payload) for e in events]
+            for number,payload in await blocking_call(read_events):
+                await capture.send_persisted(payload)
                 seq=number
             await asyncio.sleep(.12)
 

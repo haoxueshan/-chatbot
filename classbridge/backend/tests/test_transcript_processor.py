@@ -1,8 +1,7 @@
 import asyncio
 import json
-import subprocess
 import time
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import event as sql_event
@@ -47,7 +46,6 @@ async def test_invalid_final_storage_failure_and_conflicting_final_keep_evidence
     import app.ws.live as live
     with factory() as db:seed(db,mode='real')
     c=LiveCapture(AsyncMock(),'lesson','alice');c.stream_id='stream'
-    c.update_legacy=lambda *a:None
     await c.consume(event())
     with pytest.raises(ProviderError):await c.consume(event(final=True,end_ms=None))
     assert c.unconfirmed['stream:1']['text']=='한국어 English'
@@ -96,14 +94,8 @@ async def test_final_committed_by_other_writer_is_confirmed_but_not_counted(fact
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('version',['baseline','current'])
-async def test_partial_benchmark(factory,monkeypatch,version):
-    """Identical temporary SQLite, queue, input, clock and disabled preview work."""
-    import app.ws.live as current
-    module=current
-    if version=='baseline':
-        source=subprocess.check_output(['git','show','62d269f1ecab297b2bed53ef6c383b7e895b7729:classbridge/backend/app/ws/live.py']).decode('utf-8')
-        module=ModuleType('p4_baseline_live');exec(compile(source,'baseline_live.py','exec'),module.__dict__)
+async def test_partial_benchmark(factory,monkeypatch):
+    import app.ws.live as module
     with factory() as db:seed(db,mode='real')
     sessions=0;selects=0;times=[];metrics={}
     def counted_factory():
@@ -115,7 +107,6 @@ async def test_partial_benchmark(factory,monkeypatch,version):
     monkeypatch.setattr(module,'SessionLocal',counted_factory)
     sql_event.listen(factory.kw['bind'],'before_cursor_execute',counted_sql)
     c=module.LiveCapture(AsyncMock(),'lesson','alice');c.stream_id='stream';c.started=time.monotonic();c.target_language='zh-CN'
-    c.update_legacy=lambda *a:None
     queue=ASRResultQueue(metrics)
     # Isolate the DB path: both versions must consume the same 100 updates.
     # A burst into a full queue instead measures snapshot coalescing.
@@ -134,9 +125,9 @@ async def test_partial_benchmark(factory,monkeypatch,version):
         assert db.query(ProcessingTask).filter_by(kind='translate').count()==1
     assert c.current_revisions['stream:1']==101 and not c.unconfirmed
     assert partial_sessions==100
-    assert partial_selects==(101 if version=='baseline' else 100)
+    assert partial_selects==100
     ordered=sorted(times)
-    print('\nP4_BENCHMARK '+json.dumps(dict(version=version,partials=100,selects=partial_selects,
+    print('\nP4_BENCHMARK '+json.dumps(dict(partials=100,selects=partial_selects,
         sessions=partial_sessions,p50_ms=ordered[49],p95_ms=ordered[94],queue_peak=metrics['asr_result_queue_peak'],
         finals=1,duplicate_finals=0,translation_tasks=1,unconfirmed_after_final=len(c.unconfirmed))))
     sql_event.remove(factory.kw['bind'],'before_cursor_execute',counted_sql)
@@ -146,7 +137,6 @@ async def test_partial_benchmark(factory,monkeypatch,version):
 async def test_equal_display_time_still_updates_confirmation_state(factory):
     with factory() as db:seed(db,mode='real')
     c=LiveCapture(AsyncMock(),'lesson','alice');c.stream_id='stream'
-    c.update_legacy=lambda *a:None
     await c.consume(event(end_ms=None))
     await c.consume(event(end_ms=1000))
     assert c.current_revisions['stream:1']==2
@@ -158,7 +148,7 @@ async def test_equal_display_time_still_updates_confirmation_state(factory):
 async def test_known_partial_revalidates_external_database_changes(factory,change):
     from app.services.events import save_final
     with factory() as db:seed(db,mode='real')
-    c=LiveCapture(AsyncMock(),'lesson','alice');c.stream_id='stream';c.update_legacy=lambda *a:None
+    c=LiveCapture(AsyncMock(),'lesson','alice');c.stream_id='stream'
     await c.consume(event())
     sent=c.ws.send_json.await_count
     with factory() as db:

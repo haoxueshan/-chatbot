@@ -44,7 +44,7 @@ test("segment projection reuses unaffected rows and invalidates the row receivin
   assert.strictEqual(translated.find(row => row.sentence_id === "live"), live);
 });
 
-test("removed UI entrypoints stay absent and audio reprocessing plus preview remain", () => {
+test("removed UI entrypoints stay absent and audio reprocessing and source text remain", () => {
   const read=(p:string)=>readFileSync(new URL(p,import.meta.url),"utf8");
   const settings=read("../src/components/Settings.tsx");
   const session=read("../src/components/SessionView.tsx");
@@ -56,7 +56,7 @@ test("removed UI entrypoints stay absent and audio reprocessing plus preview rem
   assert.match(settings,/asr_context/);
   assert.match(session,/\/reprocess/);
   assert.match(session,/<TranscriptSegment\b/);
-  assert.match(segment,/stable_preview/);
-  assert.match(segment,/unstable_tail/);
+  assert.match(segment,/className="source-text"/);
+  assert.doesNotMatch(segment,/stable_preview|unstable_tail/);
   assert.match(session,/user_correction/); // historical version provenance remains traceable
 });

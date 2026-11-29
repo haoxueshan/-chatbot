@@ -20,7 +20,7 @@ test("14 targets share the backend registry; source is immediate and translation
     const sources = state.sources;
     state = applyEvent(state, event("translation.partial", { translation: "preview", target_language: code, text: "must not replace source" }));
     assert.equal(state.sources, sources);
-    assert.equal(orderedSegments(state)[0].translation, "preview");
+    assert.equal(orderedSegments(state)[0].translation, "");
     state = applyEvent(state, event("transcript.final", { text: "작업기억 working memory", event_seq: 1 }));
     state = applyEvent(state, event("translation.final", { translation: "final", target_language: code, event_seq: 2 }));
     assert.equal(orderedSegments(state)[0].translation, "final");

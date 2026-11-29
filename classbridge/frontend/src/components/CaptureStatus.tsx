@@ -38,7 +38,7 @@ export function CaptureStatus({ health:h, observedAt, active, settling, flushing
     {h.first_failure_code && <p role="alert">{t(`diagnostics.error.${failure ?? "generic"}`)}</p>}
     <p className="tiny">{t(h.archive_state === "SAVED" ? "diagnostics.savedAudio" : h.archive_state === "FAILED" ? "diagnostics.failedAudio" :
       h.archive_state === "WRITING" || h.archive_state === "COMMITTING" ? "diagnostics.savingAudio" : h.archive_state === "DISABLED" ? "diagnostics.noAudio" : "diagnostics.unknown")}</p>
-    {(active || settling) && <p className="tiny">{t(translationDelayed ? "diagnostics.translationDelayed" : "diagnostics.translationRunning")}</p>}
+    {(active || settling) && translationDelayed && <p className="tiny">{t("diagnostics.translationDelayed")}</p>}
     {h.pressure_state && h.pressure_state !== "NORMAL" && <p className="tiny">{t("diagnostics.pressureReason")}: {
       (h.pressure_reason ?? ["unknown"]).map(r=>t(reasonKeys[r as keyof typeof reasonKeys] ?? reasonKeys.unknown)).join(" / ")}</p>}
     <CaptureDiagnostics health={h} observedAt={observedAt} browserBufferMs={browserBufferMs}/>
