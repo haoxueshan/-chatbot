@@ -1,4 +1,14 @@
 export const runtimeDiagnosticsZh = {
+  "diagnostics.title": "录音诊断",
+  "diagnostics.unconfirmedShort": "有原文待确认",
+  "diagnostics.pressureShort": "录音积压警告",
+  "diagnostics.asrHintsModel": "来自模型配置",
+  "diagnostics.asrHintsUser": "来自识别偏好",
+  "diagnostics.asrFinalCounts": "原文定稿（通过校验 / 已消费 / 已保存 / 空文本 / 被拒绝）",
+  "diagnostics.asrFinalMissing": "录音已停止，上游未确认 {count} 个原文片段。已保留待确认文字。",
+  "diagnostics.asrEmptyFinalMatched": "其中 {count} 个片段收到空白定稿，未触发翻译。",
+  "diagnostics.asrEmptyFinalEvents": "识别服务返回了 {count} 条空白定稿事件。",
+  "diagnostics.asrRetryInputLanguage": "下次录音前请核对识别语言。说中文时可选中文或自动识别。",
   "diagnostics.history": "历史录音诊断（最近10次）",
   "diagnostics.unknown": "未知 / 暂未采集",
   "diagnostics.advanced": "高级诊断",
@@ -56,6 +66,16 @@ export const runtimeDiagnosticsZh = {
   "diagnostics.error.generic": "采集已中断，正在确认已接纳内容的保存结果。请查看诊断，收尾完成后再继续。"
 } as const;
 export const runtimeDiagnosticsEn = {
+  "diagnostics.title": "Recording diagnostics",
+  "diagnostics.unconfirmedShort": "Source text unconfirmed",
+  "diagnostics.pressureShort": "Recording backlog warning",
+  "diagnostics.asrHintsModel": "From model profile",
+  "diagnostics.asrHintsUser": "From recognition preferences",
+  "diagnostics.asrEmptyFinalMatched": "The service sent empty final text for {count} of those segments. No translation was requested for them.",
+  "diagnostics.asrEmptyFinalEvents": "The recognition service returned {count} final events with empty text.",
+  "diagnostics.asrRetryInputLanguage": "Check the recognition language before recording again. For Chinese speech, choose Chinese or automatic detection.",
+  "diagnostics.asrFinalCounts": "Final transcripts (validated / consumed / saved / empty / rejected)",
+  "diagnostics.asrFinalMissing": "Recording stopped with {count} unconfirmed transcript segments. Their text was saved for review.",
   "diagnostics.history": "Recording diagnostic history (latest 10)",
   "diagnostics.unknown": "Unknown / not sampled",
   "diagnostics.advanced": "Advanced diagnostics",
@@ -113,6 +133,16 @@ export const runtimeDiagnosticsEn = {
   "diagnostics.error.generic": "Capture interrupted; persistence of accepted content is being checked. Inspect diagnostics and continue after finalization."
 } as const;
 export const runtimeDiagnosticsKo = {
+  "diagnostics.title": "녹음 진단",
+  "diagnostics.unconfirmedShort": "미확인 원문 있음",
+  "diagnostics.pressureShort": "녹음 버퍼 경고",
+  "diagnostics.asrHintsModel": "모델 설정에서 적용",
+  "diagnostics.asrHintsUser": "음성 인식 환경설정에서 적용",
+  "diagnostics.asrEmptyFinalMatched": "이 중 {count}개는 비어 있는 최종 결과를 받아 번역을 요청하지 않았습니다.",
+  "diagnostics.asrEmptyFinalEvents": "인식 서비스가 비어 있는 최종 결과 이벤트를 {count}개 반환했습니다.",
+  "diagnostics.asrRetryInputLanguage": "다시 녹음하기 전에 음성 인식 언어를 확인하세요. 중국어 음성은 중국어 또는 자동 감지를 선택하세요.",
+  "diagnostics.asrFinalCounts": "원문 확정 (검증 통과 / 처리 / 저장 / 빈 결과 / 거부)",
+  "diagnostics.asrFinalMissing": "녹음이 중지되었으며 원문 {count}개가 미확정 상태입니다. 확인할 수 있도록 원문을 보관했습니다.",
   "diagnostics.history": "녹음 진단 이력 (최근 10회)",
   "diagnostics.unknown": "알 수 없음 / 수집 전",
   "diagnostics.advanced": "고급 진단",

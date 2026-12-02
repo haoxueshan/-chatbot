@@ -63,6 +63,7 @@ class Settings(BaseSettings):
     asr_finish_timeout_seconds: float | None = Field(default=None, gt=0, le=300)
     translation_poll_seconds: float = Field(default=.1, ge=.05, le=.6)
     translation_max_chars: int = Field(default=65536, ge=1024, le=262144)
+    multilingual_subtitles_enabled: bool = True
     upload_max_mb: int = 40
     capture_max_seconds: int = 6300
     audio_retention_days: int = 7

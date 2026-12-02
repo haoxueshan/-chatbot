@@ -1,3 +1,4 @@
+import { subtitlesZh, subtitlesEn, subtitlesKo } from "./subtitles";
 import { sessionExtraZh, sessionExtraEn, sessionExtraKo } from "./sessionExtra";
 import { sessionDetailsZh, sessionDetailsEn, sessionDetailsKo } from "./sessionDetails";
 import { settingsHelpZh, settingsHelpEn, settingsHelpKo } from "./settingsHelp";
@@ -47,6 +48,7 @@ export const zhCN = {
   ...homeZh,
   ...newSessionZh,
   ...chatZh,
+  ...subtitlesZh,
   "auth.brand": "语音理解工作台",
   "auth.eyebrow": "让理解，跨越语言",
   "auth.focus": "专注此刻。",
@@ -122,6 +124,7 @@ export const en: Locale = {
   ...homeEn,
   ...newSessionEn,
   ...chatEn,
+  ...subtitlesEn,
   "auth.brand": "Speech Workspace",
   "auth.eyebrow": "Understanding beyond language",
   "auth.focus": "Stay in the moment.",
@@ -195,6 +198,7 @@ export const ko: Locale = {
   ...homeKo,
   ...newSessionKo,
   ...chatKo,
+  ...subtitlesKo,
   "auth.brand": "음성 이해 작업 공간",
   "auth.eyebrow": "언어의 장벽을 넘어 이해하세요",
   "auth.focus": "지금 이 순간에 집중하세요.",

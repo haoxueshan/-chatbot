@@ -48,6 +48,9 @@ class Session(Base):
     mode = Column(String(10), default='demo', nullable=False)
     status = Column(String(20), default='idle', nullable=False)
     target_language = Column(String(16), nullable=False, default='zh-CN', server_default='zh-CN')
+    target_languages = Column(JSON, nullable=False,
+        default=lambda context: [context.get_current_parameters()['target_language']], server_default='[]')
+    target_languages_locked = Column(Boolean, nullable=False, default=False, server_default='0')
     asr_profile_id = Column(String(36), nullable=True) # Historical IDs survive deletion.
     asr_snapshot = Column(JSON, nullable=True)
     retain_audio = Column(Boolean, default=False, nullable=False)
@@ -118,7 +121,8 @@ class Translation(Base):
     status = Column(String(20), default='final', nullable=False)
     mode = Column(String(10), nullable=False)
     created_at = Column(DateTime(timezone=True), default=now, nullable=False)
-    __table_args__ = (UniqueConstraint('segment_id', 'translation_revision'),)
+    __table_args__ = (UniqueConstraint('segment_id', 'target_language', 'translation_revision',
+                                       name='uq_translations_segment_language_revision'),)
 
 
 class Event(Base):

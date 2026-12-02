@@ -54,7 +54,18 @@ export interface CaptureHealth {
   asr_partial_consumed?: number;
   asr_partial_coalesced?: number;
   asr_final_received?: number;
+  asr_final_validated?: number | null;
+  asr_final_consumed?: number;
   asr_final_committed?: number;
+  asr_final_rejected?: number | null;
+  asr_protocol_errors?: number | null;
+  empty_final_events?: number;
+  asr_unconfirmed_sentences?: number;
+  asr_empty_final_unconfirmed_sentences?: number;
+  asr_finish_sent?: boolean | null;
+  asr_task_finished?: boolean | null;
+  asr_results_drained?: boolean | null;
+  asr_finalization_code?: string | null;
   asr_result_queue_wait_p95_ms?: number | null;
   asr_result_queue_blocked_ms?: number | null;
   asr_result_consume_p95_ms?: number | null;
@@ -65,6 +76,7 @@ export interface CaptureHealth {
   asr_provider?: string | null;
   asr_model?: string | null;
   effective_language_hints?: string[];
+  effective_language_hints_source?: "user" | "model" | null;
   effective_vad?: Record<string, unknown>;
   first_failure_details?: FailureDetails | null;
   storage_failure_details?: FailureDetails | null;
@@ -82,7 +94,9 @@ const numericDiagnostics = [
   "receive_bytes_per_second_5s", "accept_bytes_per_second_5s", "send_bytes_per_second_5s",
   "backlog_growth_ms_per_second", "estimated_time_to_overflow_ms", "queued_audio_ms",
   "archive_queue_ms", "asr_result_queue_size", "asr_result_queue_peak", "asr_partial_received",
-  "asr_partial_consumed", "asr_partial_coalesced", "asr_final_received", "asr_final_committed",
+  "asr_partial_consumed", "asr_partial_coalesced", "asr_final_received", "asr_final_consumed", "asr_final_committed",
+  "asr_final_validated", "asr_final_rejected", "asr_protocol_errors", "empty_final_events", "asr_unconfirmed_sentences",
+  "asr_empty_final_unconfirmed_sentences",
   "asr_result_queue_wait_p95_ms", "asr_result_queue_blocked_ms", "asr_result_consume_p95_ms",
   "source_lookup_p95_ms", "source_commit_ms", "capture_db_lock_wait_ms", "event_loop_lag_p95_ms"] as const;
 const safeId = (v: unknown) => typeof v === "string" && /^[\w.:-]{1,120}$/.test(v) ? v : null;
@@ -103,6 +117,11 @@ export function diagnosticReport(h: CaptureHealth, observedAt: number | null) {
     observed_at:observedAt === null ? null : new Date(observedAt).toISOString(),
     asr_provider:safeId(h.asr_provider),asr_model:safeId(h.asr_model),
     effective_language_hints:(h.effective_language_hints ?? []).slice(0,10).map(safeId).filter(Boolean),
+    effective_language_hints_source:safeId(h.effective_language_hints_source),
+    asr_finish_sent:typeof h.asr_finish_sent === "boolean" ? h.asr_finish_sent : null,
+    asr_task_finished:typeof h.asr_task_finished === "boolean" ? h.asr_task_finished : null,
+    asr_results_drained:typeof h.asr_results_drained === "boolean" ? h.asr_results_drained : null,
+    asr_finalization_code:safeId(h.asr_finalization_code),
     finalization_phase:safeId(h.finalization_phase),archive_state:safeId(h.archive_state),
     pressure_state:safeId(h.pressure_state),first_failure_code:safeId(h.first_failure_code),
     metrics:Object.fromEntries(numericDiagnostics.map(k=>[k,finite(h[k])])),

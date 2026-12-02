@@ -1,9 +1,10 @@
 // Minomeet adaptation, MIT (c) 2026 Muhammed Shareef M.
 // Layout reference: Shadcn Admin, MIT (c) 2024 Sat Naing. See vendor licenses.
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import {
   AudioLines,
   BookOpen,
+  ChevronDown,
   ChevronRight,
   FileText,
   Home,
@@ -29,6 +30,7 @@ import { Dialog } from "./ui/dialog";
 import { cn } from "../lib/utils";
 import { LanguageSwitcher } from "./LanguageSwitcher";
 import { FolderNavigation, type FolderNavigationProps } from "./SessionFolders";
+import { useDisclosurePreference } from "../lib/useDisclosurePreference";
 
 export interface SidebarProps {
   page: Page;
@@ -55,6 +57,8 @@ export function Sidebar({
   close,
 }: SidebarProps) {
   const { t, language } = useI18n();
+  const [recentExpanded, toggleRecent] = useDisclosurePreference("recent");
+  const recentId = useId();
   const go = (action: () => void) => {
     action();
     close?.();
@@ -125,10 +129,12 @@ export function Sidebar({
       {folderNavigation && !collapsed && <FolderNavigation {...folderNavigation} variant="sidebar"
         select={id => go(() => folderNavigation.select(id))}
         manage={() => go(folderNavigation.manage)} />}
-      <div className="sidebar-label">
+      {!collapsed && <button type="button" className="sidebar-label sidebar-recent-toggle"
+        aria-expanded={recentExpanded} aria-controls={recentId} onClick={toggleRecent}>
+        {recentExpanded ? <ChevronDown size={14} aria-hidden="true"/> : <ChevronRight size={14} aria-hidden="true"/>}
         {t("sessions.recent")}<span>{formatNumber(language, sessions.length)}</span>
-      </div>
-      <div className="recent-nav">
+      </button>}
+      <div id={recentId} className="recent-nav" hidden={!recentExpanded && !collapsed}>
         {sessions.slice(0, 10).map((s) => (
           <button
             key={s.id}

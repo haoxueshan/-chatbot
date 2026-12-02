@@ -19,6 +19,7 @@ from app.models import AudioAsset, Chat, Chunk, Citation, Document, Session, Use
 from app.providers.aliyun import AliyunProvider, ProviderError
 from app.services.events import enqueue
 from app.services.knowledge import answer_question
+from app.services.rag_answering import RequestedLanguage
 from app.services.storage import get_storage, signer
 
 
@@ -157,6 +158,8 @@ class ChatBody(BaseModel):
     scope: Literal["recent", "session", "documents", "history"] = "session"
     document_ids: list[str] = Field(default_factory=list, max_length=100)
     mode: Literal["demo", "real"] = "demo"
+    answer_language: RequestedLanguage = "auto"
+    include_diagnostics: bool = False
 
 
 @router.post("/chat")
@@ -175,7 +178,8 @@ async def ask(body: ChatBody, user: User = Depends(current_user), db: DBSession 
     if body.mode == "real":
         AliyunProvider().ensure_ready()
         AliyunProvider().base()
-    return await answer_question(db, user.id, body.question.strip(), body.scope, body.session_id, body.document_ids, body.mode)
+    return await answer_question(db, user.id, body.question.strip(), body.scope, body.session_id, body.document_ids, body.mode,
+                                 answer_language=body.answer_language, include_diagnostics=body.include_diagnostics)
 
 
 @router.get("/chat")

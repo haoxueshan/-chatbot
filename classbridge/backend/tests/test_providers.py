@@ -244,6 +244,9 @@ async def test_slow_consumer_does_not_pause_upstream_read_or_pcm_send(monkeypatc
         rest = [e async for e in stream]
         expected_count = final_count
     assert len(rest)==expected_count and all(e['final'] for e in rest)
+    assert metrics['asr_final_consumed'] == expected_count
+    assert metrics['asr_final_validated'] == (expected_count + 1 if stall else expected_count)
+    assert metrics['asr_task_finished'] is (not stall)
     assert [e['sentence_id'] for e in rest]==[str(i) for i in range(1,expected_count+1)]
     assert [v for v in sent if isinstance(v,bytes)]==frames
     assert metrics['sent_audio_ms']==200 and closed==[True]

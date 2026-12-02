@@ -25,6 +25,18 @@ class CaptureTransportMetrics(dict):
         super().__init__()
         self.on_pcm_sent = on_pcm_sent
         self.on_input_finished = on_input_finished
+        self.empty_final_sentence_ids: dict[str, None] = {}
+
+
+def record_empty_final(metrics, sentence_id):
+    metrics['empty_final_events'] = metrics.get('empty_final_events', 0) + 1
+    if isinstance(metrics, CaptureTransportMetrics):
+        # Internal correlation only. Keep recent provider identities out of diagnostics.
+        identities = metrics.empty_final_sentence_ids
+        identities.pop(sentence_id, None)
+        identities[sentence_id] = None
+        if len(identities) > 512:
+            identities.pop(next(iter(identities)))
 
 
 def record_input_finished(metrics):
@@ -95,8 +107,10 @@ class ASRResultQueue(asyncio.Queue):
         ordered = sorted(self._wait_samples_ms)
         self.metrics['asr_result_queue_wait_p95_ms'] = ordered[ceil(.95 * len(ordered)) - 1]
         self.metrics['asr_result_queue_size']=self.qsize()
-        if value.get('final') is False:
-            self.metrics['asr_partial_consumed']=self.metrics.get('asr_partial_consumed',0)+1
+        final = value.get('final')
+        if type(final) is bool:
+            key = 'asr_final_consumed' if final else 'asr_partial_consumed'
+            self.metrics[key] = self.metrics.get(key, 0) + 1
         return value
 
 

@@ -1,4 +1,5 @@
 export const stageZh = {
+  "stage.sources": "引用来源（{count}）",
   "stage.owner": "负责人",
   "stage.originalDate": "日期原话",
   "stage.unconfirmed": "待确认",
@@ -20,6 +21,7 @@ export const stageZh = {
 } as const;
 type StageLocale = Record<keyof typeof stageZh, string>;
 export const stageEn: StageLocale = {
+  "stage.sources": "Sources ({count})",
   "stage.owner": "Owner",
   "stage.originalDate": "Original date wording",
   "stage.unconfirmed": "Unconfirmed",
@@ -40,6 +42,7 @@ export const stageEn: StageLocale = {
   "stage.footnote": "Unspecified owners and dates are left blank. Relative dates retain the original wording.",
 };
 export const stageKo: StageLocale = {
+  "stage.sources": "인용 출처 ({count})",
   "stage.owner": "담당자",
   "stage.originalDate": "날짜 원문",
   "stage.unconfirmed": "미확인",

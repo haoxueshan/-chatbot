@@ -1,3 +1,4 @@
+import { TranslationTargetPicker } from "./TranslationTargetPicker";
 import { translationLanguages, type TargetLanguage } from "../lib/translationLanguages";
 import { useEffect, useState } from "react";
 import { useASRProfiles } from "../lib/asrProfiles";
@@ -331,6 +332,7 @@ export function NewSession({
   submit,
   defaultRetain = false,
   defaultTarget = "zh-CN",
+  defaultTargets,
   retention = 7,
 }: {
   kind: string;
@@ -340,11 +342,13 @@ export function NewSession({
     kind: string;
     mode: Mode;
     retain_audio: boolean;
-    target_language: TargetLanguage;
+    target_language?: TargetLanguage;
+    target_languages?: TargetLanguage[];
     asr_profile_id?: string;
   }) => Promise<void>;
   defaultRetain?: boolean;
   defaultTarget?: TargetLanguage;
+  defaultTargets?: TargetLanguage[];
   retention?: number;
 }) {
   const { t } = useI18n();
@@ -353,6 +357,7 @@ export function NewSession({
     [mode, setMode] = useState<Mode>("demo"),
     [retain, setRetain] = useState(defaultRetain),
     [target, setTarget] = useState<TargetLanguage>(defaultTarget),
+    [targets, setTargets] = useState(defaultTargets ?? [defaultTarget]),
     [busy, setBusy] = useState(false),
     [error, setError] = useState("");
   const [errorDetail, setErrorDetail] = useState("");
@@ -385,7 +390,7 @@ export function NewSession({
         onSubmit={async (e) => {
           e.preventDefault();
           if (busy) return;
-          if (mode === "demo" && target !== "zh-CN") { setError("demo"); return; }
+          if (defaultTargets === undefined && mode === "demo" && target !== "zh-CN") { setError("demo"); return; }
           if (mode === "real" && !profiles.some(p=>p.id===asrProfile && p.enabled && p.validation.valid)) {setError("model");return;}
           setBusy(true);
           setError("");
@@ -398,7 +403,7 @@ export function NewSession({
               kind,
               mode,
               retain_audio: retain,
-              target_language: target,
+              ...(defaultTargets === undefined ? { target_language: target } : { target_languages: targets }),
               ...(mode==="real"?{asr_profile_id:asrProfile}:{}),
             });
           } catch (err) {
@@ -464,14 +469,15 @@ export function NewSession({
               </small>
             </button>
           </div>
-          <label>
+          {defaultTargets !== undefined ? <><TranslationTargetPicker value={targets} disabled={busy} change={setTargets}/>
+            <small>{t("subtitles.locked")}</small></> : <label>
             {t("newSession.target")}
             <select aria-label={t("newSession.target")} value={target} onChange={e=>setTarget(e.target.value as TargetLanguage)}>
               {Object.entries(translationLanguages).map(([code,language])=><option key={code} value={code}>{language.label}</option>)}
             </select>
             <small>{t("newSession.fixed")}</small>
-          </label>
-          {mode === "demo" && <p role="status">{t("newSession.demoHint")}</p>}
+          </label>}
+          {mode === "demo" && defaultTargets === undefined && <p role="status">{t("newSession.demoHint")}</p>}
           <label className="checkbox-label">
             <input
               type="checkbox"
@@ -495,7 +501,7 @@ export function NewSession({
             {error === "failed" && errorDetail && <details><summary>{t("newSession.details")}</summary>{errorDetail}</details>}
           </div>
         )}
-        <Button type="submit" className="full" disabled={busy || (mode === "demo" && target !== "zh-CN")}>
+        <Button type="submit" className="full" disabled={busy || (defaultTargets === undefined && mode === "demo" && target !== "zh-CN")}>
           {t(busy ? "newSession.busy" : "home.create")}
           <ArrowRight size={17} />
         </Button>

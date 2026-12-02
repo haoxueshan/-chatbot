@@ -3,8 +3,24 @@ import { useI18n } from "../i18n/I18nProvider";
 import { diagnosticReport, type CaptureHealth } from "../lib/captureHealth";
 import { finalizationLabel } from "../lib/captureLifecycle";
 
-export function CaptureDiagnostics({ health: h, observedAt, browserBufferMs }: {
+export function ASRFinalizationNotice({ health: h, retryHint = false }: {
+  health: CaptureHealth; retryHint?: boolean;
+}) {
+  const { t } = useI18n();
+  if (h.asr_finalization_code !== "asr_final_missing") return null;
+  const matched = h.asr_empty_final_unconfirmed_sentences ?? 0;
+  const empty = h.empty_final_events ?? 0;
+  return <p role="status">
+    {t("diagnostics.asrFinalMissing", { count: h.asr_unconfirmed_sentences ?? 0 })}
+    {matched > 0 ? ` ${t("diagnostics.asrEmptyFinalMatched", { count: matched })}` :
+      empty > 0 ? ` ${t("diagnostics.asrEmptyFinalEvents", { count: empty })}` : null}
+    {retryHint && ` ${t("diagnostics.asrRetryInputLanguage")}`}
+  </p>;
+}
+
+export function CaptureDiagnostics({ health: h, observedAt, browserBufferMs, showFinalization = true }: {
   health: CaptureHealth; observedAt: number | null; browserBufferMs: number | null;
+  showFinalization?: boolean;
 }) {
   const { t } = useI18n();
   const [copyState,setCopyState] = useState<"idle" | "copied" | "manual">("idle");
@@ -19,9 +35,14 @@ export function CaptureDiagnostics({ health: h, observedAt, browserBufferMs }: {
     catch { setManual(text);setCopyState("manual"); }
   };
   const vad=h.effective_vad;
+  const hint = h.effective_language_hints === undefined ? unknown : h.effective_language_hints.join(" / ") || t("settings.asrAuto");
+  const hintSource = h.effective_language_hints_source === "model" ? t("diagnostics.asrHintsModel") :
+    h.effective_language_hints_source === "user" ? t("diagnostics.asrHintsUser") : null;
   const rows = [
     [t("sessionDetails.currentModel"), h.asr_model ? `${h.asr_provider ?? unknown} / ${h.asr_model}` : unknown],
-    [t("settings.asrLanguage"), h.effective_language_hints === undefined ? unknown : h.effective_language_hints.join(" / ") || t("settings.asrAuto")],
+    [t("settings.asrLanguage"), hintSource ? `${hint} · ${hintSource}` : hint],
+    [t("diagnostics.asrFinalCounts"), [h.asr_final_validated ?? h.asr_final_received, h.asr_final_consumed, h.asr_final_committed,
+      h.empty_final_events, h.asr_final_rejected].map(value => n(value, "").trim()).join(" / ")],
     ["VAD", vad ? [vad.vad_model,vad.max_sentence_silence,vad.multi_threshold_mode_enabled,vad.speech_noise_threshold]
       .map(v=>v == null ? unknown : String(v)).join(" / ") : unknown],
     [t("diagnostics.receiveRate"),n(h.receive_bytes_per_second_5s,"B/s")],
@@ -56,6 +77,7 @@ export function CaptureDiagnostics({ health: h, observedAt, browserBufferMs }: {
   ];
   return <details className="capture-diagnostics">
     <summary>{t("diagnostics.advanced")}</summary>
+    {showFinalization && <ASRFinalizationNotice health={h}/>}
     <dl>{rows.map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
     <p className="tiny muted">{t("diagnostics.levelHint")}</p>
     <button className="secondary" onClick={()=>void copy()}>{t("diagnostics.copy")}</button>

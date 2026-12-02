@@ -54,6 +54,22 @@ test("diagnostic clipboard schema excludes arbitrary nested payloads and unknown
   assert.equal(recognitionStatusCode({...health,asr_state:"FAILED"}),"recognition_failed");
 });
 
+test("copied diagnostics distinguish provider completion from missing final text", () => {
+  const report = diagnosticReport({ ...health, asr_finish_sent: true, asr_task_finished: true,
+    asr_results_drained: true, asr_finalization_code: "asr_final_missing", asr_unconfirmed_sentences: 1,
+    asr_final_validated: 0, asr_final_consumed: 0, empty_final_events: 2, asr_empty_final_unconfirmed_sentences: 1,
+    effective_language_hints: ["zh"], effective_language_hints_source: "model" }, null);
+  assert.equal(report.asr_task_finished, true);
+  assert.equal(report.asr_finalization_code, "asr_final_missing");
+  assert.equal(report.first_failure_code, null);
+  assert.equal(report.metrics.asr_unconfirmed_sentences, 1);
+  assert.equal(report.metrics.empty_final_events, 2);
+  assert.equal(report.metrics.asr_empty_final_unconfirmed_sentences, 1);
+  assert.equal(report.metrics.asr_final_consumed, 0);
+  assert.deepEqual(report.effective_language_hints, ["zh"]);
+  assert.equal(report.effective_language_hints_source, "model");
+});
+
 test("runtime diagnostics and finalization labels exist in all UI languages",()=>{
   for(const language of ["zh-CN","en","ko"] as const)
     for(const key of ["diagnostics.stale","diagnostics.phase.ARCHIVE_COMMIT","diagnostics.error.source_storage_failed","diagnostics.manualCopy"] as const)

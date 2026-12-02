@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 import httpx
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidStatus, InvalidMessage, ConnectionClosed
-from app.providers.transport import tls_context, ASRResultQueue, safe_provider_code, record_pcm_sent, record_input_finished
+from app.providers.transport import tls_context, ASRResultQueue, safe_provider_code, record_pcm_sent, record_input_finished, record_empty_final
 
 
 from app.providers.errors import ProviderError
@@ -180,11 +180,17 @@ class AliyunProvider:
     async def translate(self, text, **kwargs):
         return "".join([token async for token in self.translate_stream(text, **kwargs)])
 
-    async def generate(self, prompt: str, *, system: str = "请根据证据用简体中文回答。", model=None, json_mode=False):
+    async def generate(self, prompt: str, *, system: str = "请根据证据用简体中文回答。", model=None, json_mode=False, usage=None):
         payload = {"model": model or self.value("answer_model", "qwen3.7-plus"), "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}], "enable_thinking": False}
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
         data = await self.request("/chat/completions", payload)
+        reported_usage = data.get("usage")
+        if usage is not None and isinstance(reported_usage, dict):
+            for key in ("prompt_tokens", "completion_tokens"):
+                value = reported_usage.get(key)
+                if type(value) is int and value >= 0:
+                    usage[key] = value
         return data["choices"][0]["message"]["content"]
 
     async def embeddings(self, texts: list[str]):
@@ -203,6 +209,22 @@ class AliyunProvider:
         data = await self.request("/services/rerank/text-rerank/text-rerank", {"model": self.value("rerank_model", "qwen3-rerank"), "input": {"query": question, "documents": documents}, "parameters": {"top_n": min(top_n, len(documents)), "return_documents": False}}, native=True)
         return [(r["index"], r["relevance_score"]) for r in data["output"]["results"] if 0 <= r["index"] < len(documents)]
 
+    @staticmethod
+    def _decode_asr_event(raw, task_id, metrics):
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError) as exc:
+            metrics['asr_protocol_errors'] += 1
+            raise ProviderError('protocol_error', '识别服务返回了无效的 JSON 事件。') from exc
+        try:
+            event, sentence = parse_server_event(data, task_id)
+        except ProviderError as exc:
+            metrics['asr_protocol_errors'] += 1
+            if exc.diagnostics.get('asr_rejected_final'):
+                metrics['asr_final_rejected'] += 1
+            raise
+        return data, event, sentence
+
     async def stream_asr(self, audio: AsyncIterator[bytes], *, vocabulary=None, context=None, language_hints=None, vad_model=None, on_ready=None, metrics=None) -> AsyncIterator[dict]:
         """Caller closes audio iterator on stop; final results drain until task-finished."""
         task_id = uuid.uuid4().hex
@@ -213,8 +235,9 @@ class AliyunProvider:
         sender = None
         receiver = None
         metrics = metrics if metrics is not None else {}
-        metrics.update(sent_audio_ms=0, send_wait_ms=0)
-        finish_sent = False
+        metrics.update(sent_audio_ms=0, send_wait_ms=0, asr_finish_sent=False,
+                       asr_task_finished=False, asr_protocol_errors=0,
+                       asr_final_rejected=0, asr_final_validated=0)
         finish_started = False
         finish_started_at = None
         phase='handshake'
@@ -224,14 +247,12 @@ class AliyunProvider:
             async with connect(self.base("ws"), additional_headers=headers, open_timeout=self.timeout, close_timeout=5, max_size=2**20, max_queue=32, ping_interval=20) as ws:
                 phase='task_start'
                 await ws.send(json.dumps(message))
-                first = json.loads(await asyncio.wait_for(ws.recv(), self.timeout))
-                first_event, _ = parse_server_event(first, task_id)
+                raw = await asyncio.wait_for(ws.recv(), self.timeout)
+                first, first_event, _ = self._decode_asr_event(raw, task_id, metrics)
                 if first_event == 'foreign':
                     raise ProviderError('protocol_error', '识别服务返回了不匹配的任务确认，音频尚未发送。')
                 if first_event != "task-started":
                     raise classify_error(0, first.get("header", {}).get("error_code", ""))
-                if first.get("header", {}).get("task_id") != task_id:
-                    raise ProviderError('protocol_error','识别服务返回了不匹配的任务确认，音频尚未发送，请重新开始。')
                 metrics['last_event_monotonic']=time.monotonic()
                 if on_ready:
                     await on_ready()
@@ -239,7 +260,7 @@ class AliyunProvider:
                 finishing=asyncio.get_running_loop().create_future()
 
                 async def send_audio():
-                    nonlocal finish_sent, finish_started, finish_started_at, phase
+                    nonlocal finish_started, finish_started_at, phase
                     from app.providers.asr.pcm_batcher import pcm_batch_stream
                     enabled=self.value('aliyun_asr_batch_enabled',False)
                     batches=pcm_batch_stream(audio,int(self.value('aliyun_asr_batch_ms',100)),
@@ -276,7 +297,7 @@ class AliyunProvider:
                     finish_started_at=time.monotonic()
                     finishing.set_result(None) # Recompute deadline even if finish-task send stalls.
                     await asyncio.wait_for(ws.send(json.dumps(build_finish_task(task_id))),self.timeout)
-                    finish_sent=True
+                    metrics['asr_finish_sent'] = True
 
                 results=ASRResultQueue(metrics)
                 # 64 bounded ASR messages; consumer DB/UI latency no longer
@@ -303,9 +324,9 @@ class AliyunProvider:
                             done,_=await asyncio.wait(waiting,timeout=remaining(),return_when=asyncio.FIRST_COMPLETED)
                             if sender in done:sender.result()
                             if not done:remaining() # classify the expired deadline without restarting recv
-                        data=json.loads(receiver.result())
+                        raw = receiver.result()
                         receiver=None
-                        event, normalized = parse_server_event(data, task_id)
+                        data, event, normalized = self._decode_asr_event(raw, task_id, metrics)
                         if event in ('foreign', 'unknown'):
                             key = 'foreign_task_events' if event == 'foreign' else 'unknown_provider_events'
                             metrics[key] = metrics.get(key, 0) + 1
@@ -317,12 +338,13 @@ class AliyunProvider:
                             error.diagnostics['provider_error_code']=safe_provider_code(header.get('error_code'))
                             raise error
                         if event == "task-finished":
+                            metrics['asr_task_finished'] = True
                             if finish_started:
                                 try:await asyncio.wait_for(asyncio.shield(sender),remaining())
                                 except TimeoutError:
                                     remaining() # Preserve the finish deadline's error classification.
                                     raise
-                            if not finish_sent:
+                            if not metrics['asr_finish_sent']:
                                 raise ProviderError('upstream_ended_early','识别服务提前结束了当前任务；已保存字幕保留，请手动重新开始。')
                             break
                         if event != "result-generated":
@@ -332,9 +354,13 @@ class AliyunProvider:
                             metrics['last_heartbeat_monotonic']=time.monotonic()
                             continue
                         if not normalized['text'].strip():
-                            key = 'empty_final_events' if normalized['final'] else 'empty_partial_events'
-                            metrics[key] = metrics.get(key, 0) + 1
+                            if normalized['final']:
+                                record_empty_final(metrics, normalized['sentence_id'])
+                            else:
+                                metrics['empty_partial_events'] = metrics.get('empty_partial_events', 0) + 1
                             continue
+                        if normalized['final']:
+                            metrics['asr_final_validated'] += 1
                         normalized['received_monotonic'] = time.monotonic()
                         metrics['last_transcript_monotonic']=normalized['received_monotonic']
                         metrics['transcript_events']=metrics.get('transcript_events',0)+1

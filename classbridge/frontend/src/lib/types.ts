@@ -50,8 +50,19 @@ export interface TranslationSnapshot {
   error?: string;
   latency?: Segment["latency"];
 }
+export type SegmentTranslation = {
+  target_language: TargetLanguage;
+  source_revision: number;
+  translation_revision: number;
+  text: string;
+  status: TranslationStatus;
+  error?: string | null;
+  latency?: Segment["latency"] | null;
+};
+export type SegmentTranslations = Partial<Record<TargetLanguage, SegmentTranslation>>;
 export interface Segment {
-  target_language?: TargetLanguage;
+  target_language?: TargetLanguage | null;
+  translations?: SegmentTranslations;
   source_status?: SourceStatus;
   translation_status?: TranslationStatus;
   translation_error?: string;
@@ -102,7 +113,9 @@ export interface Session {
   asr_profile_id?: string | null;
   asr_snapshot?: ASRSnapshot | null;
   asr_streams?: { stream_id: string; offset_ms: number; snapshot: ASRSnapshot | null }[];
-  target_language?: TargetLanguage;
+  target_language?: TargetLanguage | null;
+  target_languages?: TargetLanguage[];
+  target_languages_locked?: boolean;
   id: string;
   title: string;
   kind: string;
@@ -139,6 +152,7 @@ export interface BridgeEvent extends Partial<Segment> {
   cleared?: boolean;
   recovered?: boolean;
   task_kind?: string;
+  target_languages?: TargetLanguage[];
   offset_ms?: number;
   captured_ms?: number;
   ready?: boolean;
@@ -215,7 +229,9 @@ export interface Preferences {
   retain_audio: boolean;
   audio_retention_days: number;
   terms: (string | Record<string, string>)[];
-  target_language?: TargetLanguage;
+  target_language?: TargetLanguage | null;
+  target_languages?: TargetLanguage[];
+  multilingual_subtitles_enabled?: boolean;
   real_ready?: boolean;
   configuration_error?: { code: string; message: string } | null;
   model_status?: string;

@@ -3,6 +3,14 @@ export const translationLanguages = registry;
 export type TargetLanguage = keyof typeof translationLanguages;
 const supported = (code: string): code is TargetLanguage =>
   Object.prototype.hasOwnProperty.call(translationLanguages, code);
+export function sessionTargetLanguages(session: {
+  target_languages?: TargetLanguage[];
+  target_language?: TargetLanguage | null;
+}): TargetLanguage[] {
+  if (Array.isArray(session.target_languages)) return session.target_languages.filter(supported);
+  const code = session.target_language;
+  return code && supported(code) ? [code] : [];
+}
 export function translationLanguageLabel(code: string = "zh-CN"): string {
   return supported(code) ? translationLanguages[code].label : "未知语言";
 }

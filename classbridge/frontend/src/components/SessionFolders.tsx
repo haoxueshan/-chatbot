@@ -5,6 +5,7 @@ import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Dialog } from "./ui/dialog";
 import { useI18n } from "../i18n/I18nProvider";
+import { useDisclosurePreference } from "../lib/useDisclosurePreference";
 
 export interface FolderNavigationProps {
   folders: SessionFolder[];
@@ -16,12 +17,12 @@ export interface FolderNavigationProps {
 
 export function FolderNavigation({ folders, selected, select, manage, disabled, variant = "select" }: FolderNavigationProps & { variant?: "select" | "sidebar" }) {
   const { t } = useI18n();
-  const [expanded, setExpanded] = useState(true);
+  const [expanded, toggleExpanded] = useDisclosurePreference("folders");
   const listId = useId();
   if (variant === "sidebar") return <nav className="folder-sidebar" aria-label={t("folders.title")}>
     <div className="folder-sidebar-heading">
       <button aria-label={t(expanded ? "folders.collapse" : "folders.expand")} aria-expanded={expanded}
-        aria-controls={listId} onClick={() => setExpanded(!expanded)}>
+        aria-controls={listId} onClick={toggleExpanded}>
         {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}{t("folders.label")}
       </button>
       <Button variant="ghost" size="icon" aria-label={t("folders.manage")} title={t("folders.manage")} disabled={disabled} onClick={manage}><Settings2 size={16} /></Button>

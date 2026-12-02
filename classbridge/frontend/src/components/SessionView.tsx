@@ -1,15 +1,12 @@
-import { translationLanguageLabel } from "../lib/translationLanguages";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { translationLanguageLabel, type TargetLanguage } from "../lib/translationLanguages";
+import { useEffect, useRef, useState } from "react";
 import {
-  ArrowDown,
   BookOpen,
   Check,
   ChevronDown,
   ChevronLeft,
   Download,
   Expand,
-  Eye,
-  EyeOff,
   FileText,
   Focus,
   Languages,
@@ -23,21 +20,18 @@ import {
   Square,
   Trash2,
   Volume2,
-  Wifi,
   X,
 } from "lucide-react";
 import { formatTime, post, request } from "../lib/api";
 import { formatDate } from "../i18n";
 import { useLive } from "../lib/useLive";
-import { useTranscriptViewport } from "../lib/useTranscriptViewport";
-import { TranscriptViewportRow } from "./TranscriptViewportRow";
-import { buildTimeline, incidentCode } from "../lib/timeline";
+import { SubtitleWorkspace } from "./SubtitleWorkspace";
+import { TranslationTargetPicker } from "./TranslationTargetPicker";
 import { CaptureStatus } from "./CaptureStatus";
-import { CaptureDiagnostics } from "./CaptureDiagnostics";
 import { finalizationLabel } from "../lib/captureLifecycle";
+import { asrLanguageKeys, type ASRLanguageMode } from "../lib/asrLanguages";
 import type { Citation, Preferences, Session, Stage } from "../lib/types";
-import { Chat } from "./Chat";
-import { TranscriptSegment } from "./TranscriptSegment";
+import { Chat, type ChatLayout } from "./Chat";
 import { DocumentPreview, Library } from "./Library";
 import { Dialog } from "./ui/dialog";
 import { ASRSelector } from "./ASRModels";
@@ -73,117 +67,100 @@ function readable(item: unknown, labels: { owner: string; date: string; pending:
   const meaning = v.definition || v.meaning;
   return `${text}${meaning ? `: ${meaning}` : ""}${v.owner ? ` · ${labels.owner}: ${v.owner}` : ""}${v.due_original ? ` · ${labels.date}: ${v.due_original} (${v.due_basis || labels.pending})` : ""}`;
 }
-function StagePanel({
-  stages,
-  generate,
-  busy,
-  jump,
-}: {
+function stageEvidence(stage: Stage) {
+  const links = new Map<string, { number: number; sentence_id: string; source_revision?: number }>();
+  const key = (id: string, revision?: number) => id + ":" + (revision ?? "");
+  const add = (id: string, revision?: number) => {
+    const identity = key(id, revision);
+    if (!links.has(identity)) links.set(identity, { number: links.size + 1, sentence_id: id, source_revision: revision });
+  };
+  for (const id of stage.source_sentence_ids ?? []) {
+    add(id, stage.sources?.find(source => source.sentence_id === id)?.source_revision);
+  }
+  for (const source of stage.sources ?? []) add(source.sentence_id, source.source_revision);
+  for (const items of [stage.knowledge_points, stage.terms, stage.decisions, stage.action_items]) {
+    if (Array.isArray(items)) for (const item of items) {
+      for (const source of sourceReferences(item)) add(source.sentence_id, source.source_revision);
+    }
+  }
+  return { links, key };
+}
+
+function StagePanel({ stages, generate, busy, jump }: {
   stages: Stage[];
   generate: () => void;
   busy: boolean;
   jump: (id: string, revision?: number) => void;
 }) {
   const { t } = useI18n();
+  const latest = stages[stages.length - 1]?.id;
+  const [openStages, setOpenStages] = useState<Record<string, boolean>>(() => latest ? { [latest]: true } : {});
+  useEffect(() => {
+    if (latest) setOpenStages(current => current[latest] === undefined ? { ...current, [latest]: true } : current);
+  }, [latest]);
   return (
     <div className="stage-panel">
       <div className="panel-intro">
         <span className="eyebrow">{t("stage.eyebrow")}</span>
         <p>{t("stage.intro")}</p>
         <button className="secondary full" disabled={busy} onClick={generate}>
-          {busy ? (
-            <LoaderCircle size={15} className="spin" />
-          ) : (
-            <RefreshCw size={15} />
-          )}
+          {busy ? <LoaderCircle size={15} className="spin" /> : <RefreshCw size={15} />}
           {t("stage.generate")}
         </button>
       </div>
-      {stages.length ? (
-        stages.map((s, index) => (
-          <article className="stage-card" key={s.id}>
-            <div className="stage-number">
-              <span>{String(index + 1).padStart(2, "0")}</span>
-              <small>{t("stage.highlights")}</small>
+      {stages.length ? stages.map((s, index) => {
+        const open = openStages[s.id] ?? s.id === latest;
+        const { links, key } = stageEvidence(s);
+        return <details className="stage-card" key={s.id} open={open} onToggle={event => {
+          const expanded = event.currentTarget.open;
+          if (expanded !== open) setOpenStages(current => ({ ...current, [s.id]: expanded }));
+        }}>
+          <summary className="stage-heading">
+            <span>{s.topic && !/^(none|null|undefined)$/i.test(s.topic.trim()) ? s.topic : t("stage.number", { count: index + 1 })}</span>
+            <ChevronDown className="disclosure-chevron" size={14} aria-hidden="true"/>
+          </summary>
+          <p>{s.summary}</p>
+          {s.superseded && <p className="info-box">{t("stage.historical")}</p>}
+          {([
+            ["stage.knowledge", s.knowledge_points], ["stage.terms", s.terms],
+            ["stage.decisions", s.decisions], ["stage.actions", s.action_items],
+          ] as const).map(([label, items]) => Array.isArray(items) && !!items.length &&
+            <details className="stage-items" key={label}>
+              <summary>{t(label)}</summary>
+              <ul>
+                {items.map((item, i) => {
+                  const numbers = new Set(sourceReferences(item).map(source =>
+                    links.get(key(source.sentence_id, source.source_revision))!.number));
+                  return <li key={i}>
+                    {readable(item, { owner: t("stage.owner"), date: t("stage.originalDate"), pending: t("stage.unconfirmed") })}
+                    {!!numbers.size && <small className="stage-source-numbers">
+                      {Array.from(numbers, number => t("stage.source", { count: number })).join(" · ")}
+                    </small>}
+                  </li>;
+                })}
+              </ul>
+            </details>
+          )}
+          {!!links.size && <details className="stage-items stage-sources">
+            <summary>{t("stage.sources", { count: links.size })}</summary>
+            <div className="source-chips">
+              {Array.from(links, ([identity, source]) => (
+                <button key={identity} onClick={() => jump(source.sentence_id, source.source_revision)}>
+                  <BookOpen size={11} aria-hidden="true"/> {t("stage.source", { count: source.number })}
+                  {source.source_revision !== undefined && " · v" + source.source_revision}
+                </button>
+              ))}
             </div>
-            <h3>{s.topic && !/^(none|null|undefined)$/i.test(s.topic.trim()) ? s.topic : t("stage.number", { count: index + 1 })}</h3>
-            <p>{s.summary}</p>
-            {s.superseded && <p className="info-box">{t("stage.historical")}</p>}
-            {[
-              [t("stage.knowledge"), s.knowledge_points],
-              [t("stage.terms"), s.terms],
-              [t("stage.decisions"), s.decisions],
-              [t("stage.actions"), s.action_items],
-            ].map(
-              ([label, items]) =>
-                Array.isArray(items) &&
-                !!items.length && (
-                  <div className="stage-items" key={String(label)}>
-                    <h4>{String(label)}</h4>
-                    <ul>
-                      {items.map((v, i) => (
-                        <li key={i}>
-                          {readable(v, { owner: t("stage.owner"), date: t("stage.originalDate"), pending: t("stage.unconfirmed") })}
-                          {sourceReferences(v).length > 0 && (
-                            <div className="source-chips">
-                              {sourceReferences(v).map(
-                                (source: {
-                                  sentence_id: string;
-                                  source_revision: number;
-                                }) => (
-                                  <button
-                                    key={`${source.sentence_id}:${source.source_revision}`}
-                                    onClick={() =>
-                                      jump(
-                                        source.sentence_id,
-                                        source.source_revision,
-                                      )
-                                    }
-                                  >
-                                    <BookOpen size={11} /> {t("stage.original")} v
-                                    {source.source_revision}
-                                  </button>
-                                ),
-                              )}
-                            </div>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                ),
-            )}
-            {!!s.source_sentence_ids?.length && (
-              <div className="source-chips">
-                {s.source_sentence_ids.map((id, i) => (
-                  <button
-                    onClick={() =>
-                      jump(
-                        id,
-                        s.sources?.find((source) => source.sentence_id === id)
-                          ?.source_revision,
-                      )
-                    }
-                    key={id}
-                  >
-                    <BookOpen size={11} />
-                    {t("stage.source", { count: i + 1 })}
-                  </button>
-                ))}
-              </div>
-            )}
-          </article>
-        ))
-      ) : (
+          </details>}
+        </details>;
+      }) : (
         <div className="empty-state compact">
           <Sparkles size={29} />
           <h3>{t("stage.empty")}</h3>
           <p>{t("stage.emptyHint")}</p>
         </div>
       )}
-      <div className="panel-footnote">
-        {t("stage.footnote")}
-      </div>
+      <div className="panel-footnote">{t("stage.footnote")}</div>
     </div>
   );
 }
@@ -191,6 +168,8 @@ function StagePanel({
 export function SessionView({
   session,
   preferences,
+  saveRecognitionLanguage,
+  changeTargets,
   onActivity,
   refresh,
   back,
@@ -200,6 +179,8 @@ export function SessionView({
 }: {
   session: Session;
   preferences: Preferences;
+  saveRecognitionLanguage: (language: ASRLanguageMode) => Promise<void>;
+  changeTargets?: (languages: TargetLanguage[]) => Promise<void>;
   onActivity: (active: boolean) => void;
   refresh: () => void;
   back: () => void;
@@ -214,7 +195,8 @@ export function SessionView({
   });
   const [microphones, setMicrophones] = useState<{ deviceId: string; label: string }[]>([]);
   const [deviceError,setDeviceError]=useState<"" | "sessionDetails.devicesUnsupported" | "sessionDetails.devicesFailed">("");
-  const [manualTranscript,setManualTranscript]=useState<string | null>(null);
+  const [exportScope, setExportScope] = useState({ source: true, unconfirmed: false, hidden: [] as TargetLanguage[] });
+  const [languageBusy, setLanguageBusy] = useState(false);
   const [modelBusy,setModelBusy]=useState(false),[selectedModel,setSelectedModel]=useState(session.asr_profile_id || "");
   useEffect(()=>setSelectedModel(session.asr_profile_id || ""),[session.id,session.asr_profile_id]);
   const deviceGeneration=useRef(0);
@@ -252,80 +234,36 @@ export function SessionView({
   const [tab, setTab] = useState<"subtitles" | "summary" | "chat">("subtitles"),
     [sideTab, setSideTab] = useState<"summary" | "chat">("summary"),
     [sidebar, setSidebar] = useState(true),
-    [showOriginal, setShowOriginal] = useState(preferences.show_original),
     [focus, setFocus] = useState(false),
-    [following, setFollowing] = useState(true),
+    [subtitleJump, setSubtitleJump] = useState<{ id: string; token: number } | null>(null),
     [selectedSource, setSelectedSource] = useState<Citation | null>(null),
     [busy, setBusy] = useState(false),
     [exporting, setExporting] = useState(false),
     [exportBusy, setExportBusy] = useState(false),
     [documentsOpen, setDocumentsOpen] = useState(false);
-  const timeline = useMemo(() => buildTimeline(
-    showOriginal ? live.segments : live.segments.filter(s => s.source_status !== "partial"),
-    live.gaps,
-  ), [live.segments, live.gaps, showOriginal]);
-  const list = useRef<HTMLDivElement>(null),
-    end = useRef<HTMLDivElement>(null);
-  const refreshFollowTarget = useRef<(() => void) | null>(null);
-  const followingRef = useRef(following);
-  followingRef.current = following;
-  const viewport = useTranscriptViewport(timeline,list,followingRef,
-    `${session.id}:${showOriginal}:${preferences.subtitle_size}:${language}:${focus}:${sidebar}`);
+  const [chatLayout, setChatLayout] = useState<ChatLayout>("transcript");
+  const previousChatLayout = useRef<Exclude<ChatLayout, "focus">>("transcript");
+  const changeChatLayout = (layout: ChatLayout) => {
+    if (layout === "focus") {
+      setFocus(false);
+      setSideTab("chat");
+      setTab("chat");
+    } else {
+      previousChatLayout.current = layout;
+    }
+    setChatLayout(layout);
+  };
   useEffect(() => {
     onActivity(live.active || live.settling);
     return () => onActivity(false);
   }, [live.active, live.settling, onActivity]);
-  useEffect(() => {
-    const el = list.current;
-    if (viewport.enabled || !following || !el) return;
-    let frame: number | undefined;
-    const schedule = () => {
-      if (frame !== undefined) return;
-      frame = window.requestAnimationFrame(() => {
-        frame = undefined;
-        if (!followingRef.current) return;
-        const bottom = Math.max(0, el.scrollHeight - el.clientHeight);
-        if (Math.abs(bottom - el.scrollTop) > 1) el.scrollTo({ top: bottom, behavior: "auto" });
-      });
-    };
-    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(schedule);
-    observer?.observe(el);
-    let observedTail: Element | null = null;
-    const refreshTarget = () => {
-      const latest = end.current?.previousElementSibling ?? null;
-      if (latest !== observedTail) {
-        if (observedTail) observer?.unobserve(observedTail);
-        if (latest) observer?.observe(latest);
-        observedTail = latest;
-      }
-      schedule();
-    };
-    refreshFollowTarget.current = refreshTarget;
-    refreshTarget();
-    return () => {
-      refreshFollowTarget.current = null;
-      observer?.disconnect();
-      if (frame !== undefined) window.cancelAnimationFrame(frame);
-    };
-  }, [following, tab, session.id, viewport.enabled]);
-  useEffect(() => {
-    refreshFollowTarget.current?.();
-  }, [timeline, showOriginal]);
   useEffect(() => {
     const timer = setInterval(refresh, 5000);
     return () => clearInterval(timer);
   }, [refresh]);
   const jump = (sentenceId: string) => {
     setTab("subtitles");
-    setFollowing(false);followingRef.current=false;
-    const index=timeline.findIndex(item=>item.kind==="segment" && item.segment.sentence_id===sentenceId);
-    if(index>=0)viewport.scrollToIndex(index);
-    setTimeout(() => {
-      const target = document.getElementById(`sentence-${sentenceId}`);
-      if(!viewport.enabled)target?.scrollIntoView({ behavior: "auto", block: "center" });
-      target?.classList.add("highlight-source");
-      setTimeout(() => target?.classList.remove("highlight-source"), 5000);
-    }, 80);
+    setSubtitleJump(previous => ({ id: sentenceId, token: (previous?.token ?? 0) + 1 }));
   };
   const citation = (c: Citation) => {
     setSelectedSource(c);
@@ -333,8 +271,10 @@ export function SessionView({
       c.kind === "sentence" &&
       (!c.session_id || c.session_id === session.id) &&
       c.sentence_id
-    )
+    ) {
+      if (chatLayout === "focus") changeChatLayout(previousChatLayout.current);
       jump(c.sentence_id);
+    }
   };
   const jumpEvidence = async (id: string, revision?: number) => {
     jump(id);
@@ -379,7 +319,8 @@ export function SessionView({
     try {
       const job = await post<{ task_id: string }>(
         `/sessions/${session.id}/exports`,
-        { format },
+        { format, include_source: exportScope.source, include_unconfirmed: exportScope.source && exportScope.unconfirmed,
+          target_languages: live.targetLanguages.filter(code => !exportScope.hidden.includes(code)) },
       );
       notify(t("sessionDetails.exportQueued"));
       for (let i = 0; i < 60; i++) {
@@ -408,10 +349,53 @@ export function SessionView({
       setExportBusy(false);
     }
   };
-  const target = session.target_language || "zh-CN";
-  const targetLabel = translationLanguageLabel(target);
+  const targetNames = live.targetLanguages.map(translationLanguageLabel).join(" / ");
+  const targetLabel = live.targetLanguages.length > 2 ? t("subtitles.selectedCount", { count: live.targetLanguages.length })
+    : targetNames || t("subtitles.none");
+  const activeHints = live.effectiveASR?.hints;
+  const canEditRecognition = !live.active && !live.settling &&
+    !["preparing", "recording", "processing"].includes(session.status);
+  const changeRecognitionLanguage = async (mode: ASRLanguageMode) => {
+    setLanguageBusy(true);
+    try { await saveRecognitionLanguage(mode); }
+    catch { notify(t("sessionDetails.saveRecognitionLanguageFailed")); }
+    finally { setLanguageBusy(false); }
+  };
+  const captureControls = (
+        <div className="capture-main">
+          {live.active ? (
+            <button className="stop-button" disabled={live.flushing} onClick={() => live.stop()}>
+              <Square size={16} fill="currentColor" />
+              {live.flushing ? t("capture.flushing") : live.preparing ? t("capture.cancel") : t(session.mode === "demo" ? "capture.stopDemo" : "capture.stop")}
+            </button>
+          ) : (
+            <button
+              className="primary capture-start"
+              disabled={
+                modelBusy || languageBusy || live.settling ||
+                live.connection !== "connected" ||
+                live.elapsed >= 105 * 60 * 1000
+              }
+              onClick={() => void live.start()}
+            >
+              {session.mode === "demo" ? (
+                <Sparkles size={18} />
+              ) : (
+                <Mic size={18} />
+              )}
+              <span>{live.settling ? t(`diagnostics.phase.${finalizationLabel(live.health)}` as "diagnostics.phase.PENDING") :
+                live.elapsed>0 && session.mode === "real" ? t("diagnostics.continue") : t(session.mode === "demo" ? "capture.startDemo" : "capture.start")}</span>
+            </button>
+          )}
+          {live.connection !== "connected" && !live.active && (
+            <button className="secondary" onClick={live.retry}>
+              {t("capture.retry")}
+            </button>
+          )}
+        </div>
+  );
   return (
-    <div className={`session-view ${focus ? "focus-mode" : ""}`}>
+    <div className={`session-view ${focus ? "focus-mode" : ""} ${chatLayout === "focus" ? "chat-focus-mode" : ""}`}>
       <div className="session-heading">
         <div className="session-title-group">
           <h1 title={session.title}>{session.title}</h1>
@@ -419,10 +403,26 @@ export function SessionView({
             <span className={`badge ${session.mode === "demo" ? "amber" : "blue"}`}>
               {t(session.mode === "demo" ? "sessionTools.demo" : "sessionTools.real")}
             </span>
-            <span>
+            <span title={targetNames}>
               <Languages size={13} />
-              {targetLabel}
+              {t("sessionDetails.targetLabel", { target: targetLabel })}
             </span>
+            {preferences.multilingual_subtitles_enabled && changeTargets && (
+              session.target_languages_locked ? <small>{t("subtitles.locked")}</small>
+              : <TranslationTargetPicker value={live.targetLanguages} disabled={!canEditRecognition} change={changeTargets}/>
+            )}
+            {session.mode === "real" && (canEditRecognition ? (
+              <label className="session-recognition-language" title={t("settings.asrHint")}>
+                {t("sessionDetails.recognitionPreference")}
+                <select value={preferences.asr_language_mode ?? "auto"} disabled={languageBusy || modelBusy}
+                  onChange={(event) => void changeRecognitionLanguage(event.target.value as ASRLanguageMode)}>
+                  {(Object.keys(asrLanguageKeys) as ASRLanguageMode[]).map(mode =>
+                    <option key={mode} value={mode}>{t(asrLanguageKeys[mode])}</option>)}
+                </select>
+              </label>
+            ) : live.active && !live.preparing && activeHints !== undefined ? (
+              <span>{t("sessionDetails.recognitionApplied", { hint: activeHints.join(" / ") || t("settings.asrAuto") })}</span>
+            ) : null)}
           </div>
         </div>
         <details
@@ -462,7 +462,7 @@ export function SessionView({
                   ? t("sessionDetails.demoHint", { target: targetLabel })
                   : live.active
                     ? t("sessionDetails.currentHint", { hint: live.preparing ? t("sessionDetails.waiting") : live.effectiveASR?.hints === undefined ? t("settings.unreported") : live.effectiveASR.hints.length ? live.effectiveASR.hints.join(" / ") : t("settings.asrAuto"), target: targetLabel })
-                    : t("sessionDetails.nextHint", { hint: t(preferences.asr_language_mode === "ko" ? "settings.asrKo" : preferences.asr_language_mode === "ko_en" ? "settings.asrKoEn" : "settings.asrAuto"), target: targetLabel })}
+                    : t("sessionDetails.nextHint", { hint: t(asrLanguageKeys[preferences.asr_language_mode ?? "auto"] ?? asrLanguageKeys.auto), target: targetLabel })}
               </span>
               {live.active && live.effectiveASR?.model && (
                 <span>{t("sessionDetails.currentModel")} {live.effectiveASR.provider} / {live.effectiveASR.model}</span>
@@ -523,23 +523,30 @@ export function SessionView({
                   <ChevronDown size={13} />
                 </button>
                 {exporting && (
-                  <div className="dropdown-menu">
+                  <div className="dropdown-menu subtitle-export-options">
+                    <fieldset>
+                      <legend>{t("subtitles.exportScope")}</legend>
+                      <label><input type="checkbox" checked={exportScope.source} onChange={() => setExportScope(old => ({ ...old, source: !old.source }))}/>
+                        {t("subtitles.includeSource")}
+                      </label>
+                      {exportScope.source && <label><input type="checkbox" checked={exportScope.unconfirmed}
+                        onChange={() => setExportScope(old => ({ ...old, unconfirmed: !old.unconfirmed }))}/>
+                        {t("subtitles.includeUnconfirmed")}
+                      </label>}
+                      {live.targetLanguages.map(code => <label key={code}><input type="checkbox" checked={!exportScope.hidden.includes(code)}
+                        onChange={() => setExportScope(old => ({ ...old, hidden: old.hidden.includes(code) ?
+                          old.hidden.filter(item => item !== code) : [...old.hidden, code] }))}/>
+                        {translationLanguageLabel(code)}
+                      </label>)}
+                    </fieldset>
                     {[
                       ["md", "Markdown"],
                       ["txt", t("sessionTools.txt")],
                       ["pdf", t("sessionTools.pdf")],
                     ].map(([value, label]) => (
-                      <a
-                        key={value}
-                        download
-                        href={`/api/sessions/${session.id}/export?format=${value}`}
-                        onClick={(event) => {
-                          event.preventDefault();
-                          void downloadReport(value);
-                        }}
-                      >
-                        {label}
-                      </a>
+                      <button key={value} type="button" className="text-button"
+                        disabled={!exportScope.source && !live.targetLanguages.some(code => !exportScope.hidden.includes(code))}
+                        onClick={() => void downloadReport(value)}>{label}</button>
                     ))}
                   </div>
                 )}
@@ -548,7 +555,10 @@ export function SessionView({
                 className="icon-button"
                 title={t(focus ? "sessionTools.exitFocus" : "sessionTools.focus")}
                 aria-label={t("sessionTools.toggleFocus")}
-                onClick={() => setFocus(!focus)}
+                onClick={() => {
+                  if (chatLayout === "focus") changeChatLayout(previousChatLayout.current);
+                  setFocus(!focus);
+                }}
               >
                 {focus ? <Expand size={18} /> : <Focus size={18} />}
               </button>
@@ -779,24 +789,12 @@ export function SessionView({
           </div>
         </details>
       </div>
-      {live.preparing && (
-        <div className="mode-banner real" role="status">
-          {t("capture.preparing")}
-        </div>
-      )}
-      {!live.preparing && live.health && <CaptureStatus health={live.health}
+      <CaptureStatus health={live.health} preparing={live.preparing} queue={live.queue}
         observedAt={live.healthObservedAt} active={live.active} settling={live.settling} flushing={live.flushing}
         browserBufferMs={live.browserBufferMs} connected={live.connection === "connected"}
         browserBufferWarning={live.browserBufferWarning}
-        translationDelayed={live.segments.some(s=>s.translation_status === "failed")}/>}
-      {!!session.capture_diagnostic_history?.length && <details className="info-box capture-health">
-        <summary>{t("diagnostics.history")}</summary>
-        {session.capture_diagnostic_history.slice(0,10).map(item=>item.diagnostics && <details key={item.event_id}>
-          <summary>{item.diagnostic_saved_at} · {item.diagnostics.asr_model ?? t("diagnostics.unknown")}</summary>
-          <CaptureDiagnostics health={item.diagnostics} observedAt={null} browserBufferMs={null}/>
-        </details>)}
-      </details>}
-
+        translationDelayed={live.segments.some(s => Object.values(s.translations ?? {}).some(lane => lane?.status === "failed"))}
+        history={session.capture_diagnostic_history}/>
       {live.notice && (
         <div className="session-notice" role="alert">
           <span>{live.notice}</span>
@@ -820,7 +818,11 @@ export function SessionView({
             <button
               key={String(key)}
               className={tab === key ? "active" : ""}
-              onClick={() => setTab(key as typeof tab)}
+              onClick={() => {
+                const next = key as typeof tab;
+                setTab(next);
+                if (next !== "subtitles") setSideTab(next);
+              }}
             >
               <I size={16} />
               {String(label)}
@@ -829,92 +831,19 @@ export function SessionView({
         })}
       </div>
       <div
-        className={`session-body ${!sidebar ? "side-collapsed" : ""} mobile-${tab}`}
+        className={`session-body ${!sidebar ? "side-collapsed" : ""} mobile-${tab} ${!focus && sideTab === "chat" && chatLayout === "balanced" ? "chat-balanced" : ""}`}
       >
-        <section className="subtitle-panel">
-          <div className="subtitle-toolbar">
+        <SubtitleWorkspace key={session.id} sessionId={session.id} notify={notify} segments={live.segments} gaps={live.gaps} languages={live.targetLanguages}
+          fullscreenControls={<><span>{t(live.active && !live.preparing && !live.flushing ? "capture.recording" :
+            live.flushing ? "capture.flushing" : `capture.${live.connection}`)} · {formatTime(live.elapsed)}</span>{captureControls}</>}
+          showSource={preferences.show_original} jump={subtitleJump} fontSize={preferences.subtitle_size || 24} demo={session.mode === "demo"}
+          controls={<>
             <h2>
               <AudioMark />
               {t("transcript.title")}<span>{t("transcript.count", { count: live.segments.length })}</span>
             </h2>
-            <button className="text-button" disabled={!live.segments.length} onClick={async()=>{
-              const text=live.segments.map(s=>`${formatTime(s.start_ms)} · ${t(s.source_status === "interrupted" ? "transcript.uncertain" : s.source_final ? "transcript.final" : "transcript.partial")}\n${s.text}\n${s.translation || ""}`).join("\n\n");
-              try { await navigator.clipboard.writeText(text);notify(t("transcript.copied")); }
-              catch { setManualTranscript(text); }
-            }}>{t("transcript.copyAll")}</button>
-            <button
-              className="text-button"
-              aria-label={showOriginal ? t("transcript.hide") : t("transcript.show")}
-              onClick={() => setShowOriginal(!showOriginal)}
-            >
-              {showOriginal ? <Eye size={15} /> : <EyeOff size={15} />}
-              <span>{showOriginal ? t("transcript.show") : t("transcript.hide")}</span>
-            </button>
-          </div>
-          <div
-            className={`subtitle-list${viewport.enabled ? " is-virtualized" : ""}`}
-            role="region"
-            aria-label={t("transcript.region")}
-            tabIndex={0}
-            ref={list}
-            data-total-count={timeline.length}
-            data-virtualized={viewport.enabled}
-            onScroll={() => {
-              const el = list.current;
-              if (el) {
-                if(viewport.enabled && viewport.programmaticScroll()){viewport.onScroll();return;}
-                followingRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-                setFollowing(followingRef.current);
-                viewport.onScroll();
-              }
-            }}
-          >
-            {!live.segments.length && (
-              <div className="subtitle-empty">
-                <span className="empty-mic">
-                  <Mic size={35} />
-                </span>
-                <span className="eyebrow">{t("sessionExtra.ready")}</span>
-                <h2>{t("transcript.empty")}</h2>
-                <p>
-                  {session.mode === "demo"
-                    ? t("transcript.demoHint")
-                    : t("transcript.realHint")}
-                </p>
-                <div>
-                  <span>
-                    <Languages size={16} />
-                    {t("transcript.keep")}
-                  </span>
-                  <span>
-                    <BookOpen size={16} />
-                    {t("transcript.cite")}
-                  </span>
-                </div>
-              </div>
-            )}
-            {viewport.enabled && <div aria-hidden="true" style={{height:viewport.before}}/>}
-            {!showOriginal && live.active && live.segments.some(s => s.source_status === "partial") &&
-              <p className="tiny muted" role="status">{t("transcript.partial")}</p>}
-            {timeline.slice(viewport.start,viewport.end).map((item) => {
-              const row = (content: React.ReactNode) => viewport.enabled ?
-                <TranscriptViewportRow key={item.key} id={item.key} register={viewport.register}>{content}</TranscriptViewportRow> : content;
-              if (item.kind === "gap") return row(
-                <div className="gap-marker" key={item.key} data-timeline-key={item.key}>
-                  {formatTime(item.time)} · {t(`diagnostics.incident.${incidentCode(item.related)}`)}
-                  {incidentCode(item.related) === "unknown" && <> · {Array.from(new Set(item.related.map(e=>e.message).filter(Boolean))).join("；") || t("diagnostics.incident.pending")}</>}
-                </div>
-              );
-              const s = item.segment;
-              return row(
-              <TranscriptSegment
-                key={item.key}
-                segment={s}
-                target={target}
-                targetLabel={targetLabel}
-                showOriginal={showOriginal}
-                fontSize={preferences.subtitle_size || 24}
-                speakerButton={s.speaker != null && (
+          </>} sourceActions={s => <>
+                {s.speaker != null && (
                     <button
                       className="text-button"
                       disabled={live.active || live.settling}
@@ -946,41 +875,23 @@ export function SessionView({
                         t("sessionExtra.speaker", { speaker: s.speaker })}
                     </button>
                   )}
-                correctionButton={s.provenance === "user_correction" && <button className="text-button" onClick={() => void jumpEvidence(s.sentence_id, s.source_revision - 1)}>
+                {s.provenance === "user_correction" && <button className="text-button" onClick={() => void jumpEvidence(s.sentence_id, s.source_revision - 1)}>
                   {t("sessionExtra.corrected", { revision: s.source_revision - 1 })}
                 </button>}
-              />
-              );
-            })}
-            {viewport.enabled && <div aria-hidden="true" style={{height:viewport.after}}/>}
-            <div ref={end} className="subtitle-bottom" />
-          </div>
-          {!following && !!live.segments.length && (
-            <button
-              className="follow-button"
-              onClick={() => {
-                followingRef.current=true;setFollowing(true);
-                if(viewport.enabled)viewport.scrollToIndex(timeline.length-1);
-                else end.current?.scrollIntoView({ behavior: "auto" });
-              }}
-            >
-              <ArrowDown size={14} />
-              {t("transcript.latest")}
-            </button>
-          )}
-        </section>
+
+          </>}/>
         <aside className="insight-sidebar">
           <div className="insight-tabs">
             <button
               className={sideTab === "summary" ? "active" : ""}
-              onClick={() => setSideTab("summary")}
+              onClick={() => { setSideTab("summary"); setTab("summary"); }}
             >
               <Sparkles size={16} />
               {t("stage.highlights")}
             </button>
             <button
               className={sideTab === "chat" ? "active" : ""}
-              onClick={() => setSideTab("chat")}
+              onClick={() => { setSideTab("chat"); setTab("chat"); }}
             >
               <MessageSquare size={16} />
               {t("chat.tab")}
@@ -1003,6 +914,9 @@ export function SessionView({
               sessionId={session.id}
               mode={session.mode}
               onCitation={citation}
+              layout={chatLayout}
+              onLayout={changeChatLayout}
+              onToggleFocus={() => changeChatLayout(chatLayout === "focus" ? previousChatLayout.current : "focus")}
             />
           </div>
         </aside>
@@ -1012,13 +926,7 @@ export function SessionView({
           <span
             className={`connection-dot ${live.connection === "connected" ? "connected" : ""}`}
           />
-          <div>
-            <strong>{t(`capture.${live.connection}`)}</strong>
-            <small>
-              <Wifi size={11} />
-              {t("capture.queue", { count: live.queue })}
-            </small>
-          </div>
+          <strong className="capture-connection">{t(`capture.${live.connection}`)}</strong>
           <div className="capture-divider" />
           <span className="capture-time" title={t("capture.time")}>
             {formatTime(live.elapsed)}
@@ -1036,38 +944,7 @@ export function SessionView({
             </div>
           )}
         </div>
-        <div className="capture-main">
-          {live.settling && !live.active && <span className="tiny muted">{t("diagnostics.finalizingHint")}</span>}
-          {live.active ? (
-            <button className="stop-button" disabled={live.flushing} onClick={() => live.stop()}>
-              <Square size={16} fill="currentColor" />
-              {live.flushing ? t("capture.flushing") : live.preparing ? t("capture.cancel") : t(session.mode === "demo" ? "capture.stopDemo" : "capture.stop")}
-            </button>
-          ) : (
-            <button
-              className="primary capture-start"
-              disabled={
-                modelBusy || live.settling ||
-                live.connection !== "connected" ||
-                live.elapsed >= 105 * 60 * 1000
-              }
-              onClick={() => void live.start()}
-            >
-              {session.mode === "demo" ? (
-                <Sparkles size={18} />
-              ) : (
-                <Mic size={18} />
-              )}
-              <span>{live.settling ? t(`diagnostics.phase.${finalizationLabel(live.health)}` as "diagnostics.phase.PENDING") :
-                live.elapsed>0 && session.mode === "real" ? t("diagnostics.continue") : t(session.mode === "demo" ? "capture.startDemo" : "capture.start")}</span>
-            </button>
-          )}
-          {live.connection !== "connected" && !live.active && (
-            <button className="secondary" onClick={live.retry}>
-              {t("capture.retry")}
-            </button>
-          )}
-        </div>
+        {captureControls}
       </div>
       {!!session.tasks?.some(
         (t) =>
@@ -1130,10 +1007,6 @@ export function SessionView({
           close={() => setSelectedSource(null)}
         />
       )}
-      {manualTranscript !== null && <Dialog title={t("transcript.copyAll")} close={()=>setManualTranscript(null)}>
-        <p>{t("transcript.manualCopy")}</p>
-        <textarea aria-label={t("transcript.copyAll")} readOnly rows={14} value={manualTranscript} onFocus={e=>e.currentTarget.select()}/>
-      </Dialog>}
       {documentsOpen && (
         <Dialog title={t("sessionTools.documents")} className="session-documents" close={() => setDocumentsOpen(false)}>
             <div className="modal-title">

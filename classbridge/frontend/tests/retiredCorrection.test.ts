@@ -50,12 +50,14 @@ test("removed UI entrypoints stay absent and audio reprocessing and source text 
   const session=read("../src/components/SessionView.tsx");
   const segment=read("../src/components/TranscriptSegment.tsx");
   assert.doesNotMatch(settings,/上下文辅助校正|asr_assist_enabled|correction:/);
-  for (const component of [session, segment]) {
+  const workspace=read("../src/components/SubtitleWorkspace.tsx");
+  for (const component of [session, workspace, segment]) {
     assert.doesNotMatch(component,/CorrectionCard|推测校正|\/corrections\//);
   }
   assert.match(settings,/asr_context/);
   assert.match(session,/\/reprocess/);
-  assert.match(session,/<TranscriptSegment\b/);
+  assert.match(session,/<SubtitleWorkspace\b/);
+  assert.match(workspace,/<TranscriptSegment\b/);
   assert.match(segment,/className="source-text"/);
   assert.doesNotMatch(segment,/stable_preview|unstable_tail/);
   assert.match(session,/user_correction/); // historical version provenance remains traceable

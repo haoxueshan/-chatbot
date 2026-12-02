@@ -54,7 +54,7 @@ async def test_timestamp_final_revision_reuses_exact_completed_translation(facto
     with factory() as db:
         save_final(db,'lesson','stream','stream:1',3,'Hello world.',0,1500)
         row=db.query(SegmentRevision).filter_by(source_revision=3).one()
-        tid2=db.query(ProcessingTask).filter_by(idempotency_key=f'translate:{row.id}').one().id
+        tid2=db.query(ProcessingTask).filter_by(idempotency_key=f'translate:{row.id}:zh-CN').one().id
     await tasks.execute_task(tid2)
     assert calls==['Hello world.']
     with factory() as db:
@@ -77,13 +77,14 @@ async def test_formal_reuse_requires_content_language_spec_and_completion(factor
         previous=db.get(ProcessingTask,tid)
         if mismatch=='incomplete':previous.result={**previous.result,'translation_complete':False}
         if mismatch=='missing_proof':previous.result={}
-        if mismatch=='language':db.get(Session,'lesson').target_language='en'
+        if mismatch=='language':
+            session=db.get(Session,'lesson');session.target_language='en';session.target_languages=['en']
         if mismatch=='translation':db.query(Translation).one().text='unverified replacement'
         db.commit()
         text='Different source.' if mismatch=='text' else 'Hello world.'
         save_final(db,'lesson','stream','stream:1',3,text,0,1500)
         row=db.query(SegmentRevision).filter_by(source_revision=3).one()
-        tid2=db.query(ProcessingTask).filter_by(idempotency_key=f'translate:{row.id}').one().id
+        tid2=db.query(ProcessingTask).filter_by(idempotency_key=f'translate:{row.id}:{"en" if mismatch=="language" else "zh-CN"}').one().id
     await tasks.execute_task(tid2)
     assert len(calls)==2
 

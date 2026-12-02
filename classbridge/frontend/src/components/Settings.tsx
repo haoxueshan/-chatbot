@@ -1,4 +1,5 @@
-import { translationLanguages, translationLanguageLabel, formatTranslationTerms, parseTranslationTerms, type TargetLanguage } from "../lib/translationLanguages";
+import { TranslationTargetPicker } from "./TranslationTargetPicker";
+import { sessionTargetLanguages, translationLanguages, translationLanguageLabel, formatTranslationTerms, parseTranslationTerms, type TargetLanguage } from "../lib/translationLanguages";
 import { useEffect, useRef, useState } from "react";
 import {
   BookOpen,
@@ -16,7 +17,7 @@ import { Card } from "./ui/card";
 import { Textarea } from "./ui/input";
 import type { Preferences } from "../lib/types";
 import { classroomPreset } from "../lib/classroomPreset";
-import { asrLanguageLabels, type ASRLanguageMode } from "../lib/asrLanguages";
+import { asrLanguageKeys, type ASRLanguageMode } from "../lib/asrLanguages";
 import { ASRModels } from "./ASRModels";
 import { LanguageSwitcher } from "./LanguageSwitcher";
 import { useI18n } from "../i18n/I18nProvider";
@@ -28,7 +29,7 @@ export function Settings({
   save: (p: Preferences) => Promise<void>;
 }) {
   const { t, language } = useI18n();
-  const [savedTarget, setSavedTarget] = useState(preferences.target_language);
+  const [savedTargets, setSavedTargets] = useState(() => sessionTargetLanguages(preferences));
   const [draft, setDraft] = useState(preferences),
     [terms, setTerms] = useState(""),
     [busy, setBusy] = useState(false),
@@ -48,8 +49,10 @@ export function Settings({
     setMessage("");
     try {
       const parsed = terms === formatTranslationTerms(preferences.terms) ? preferences.terms : parseTranslationTerms(terms);
-      await save({ ...draft, terms: parsed });
-      setSavedTarget(draft.target_language);
+      const { target_language, target_languages, ...other } = draft;
+      await save({ ...other, terms: parsed, ...(preferences.multilingual_subtitles_enabled
+        ? { target_languages: sessionTargetLanguages(draft) } : target_language ? { target_language } : {}) });
+      setSavedTargets(sessionTargetLanguages(draft));
       setMessage("saved");
     } catch (e) {
       setMessage("failed");
@@ -84,9 +87,9 @@ export function Settings({
         {message && (
           <div role="status" className="info-box">
             {t(message === "saved" ? "settings.savedNotice" : "settings.failedNotice", {
-              language: language === "zh-CN"
-                ? translationLanguageLabel(savedTarget)
-                : new Intl.DisplayNames([language], { type: "language" }).of(savedTarget || "zh-CN") || savedTarget || "zh-CN",
+              language: savedTargets.map(code => language === "zh-CN" ? translationLanguageLabel(code)
+                : new Intl.DisplayNames([language], { type: "language" }).of(code) || translationLanguageLabel(code)).join(" / ")
+                || t("subtitles.none"),
             })}
           </div>
         )}
@@ -204,19 +207,23 @@ export function Settings({
                 })
               }
             >
-              {Object.keys(asrLanguageLabels).map((value) => (
+              {Object.entries(asrLanguageKeys).map(([value, label]) => (
                 <option key={value} value={value}>
-                  {t(value === "auto" ? "settings.asrAuto" : value === "ko_en" ? "settings.asrKoEn" : "settings.asrKo")}
+                  {t(label)}
                 </option>
               ))}
             </select>
           </label>
-          <label className="settings-row">
+          {preferences.multilingual_subtitles_enabled ? <div className="settings-row">
             <div><strong>{t("settings.target")}</strong><small>{t("settings.targetHint")}</small></div>
-            <select aria-label={t("settings.target")} value={draft.target_language || "zh-CN"} onChange={e=>setDraft({...draft,target_language:e.target.value as TargetLanguage})}>
+            <TranslationTargetPicker value={sessionTargetLanguages(draft)} disabled={busy}
+              change={target_languages => setDraft({ ...draft, target_languages })}/>
+          </div> : <label className="settings-row">
+            <div><strong>{t("settings.target")}</strong><small>{t("settings.targetHint")}</small></div>
+            <select aria-label={t("settings.target")} value={draft.target_language || "zh-CN"} onChange={e=>setDraft({...draft,target_language:e.target.value as TargetLanguage,target_languages:undefined})}>
               {Object.entries(translationLanguages).map(([code, item])=><option key={code} value={code}>{language === "zh-CN" ? item.label : new Intl.DisplayNames([language], { type: "language" }).of(code) || item.label}</option>)}
             </select>
-          </label>
+          </label>}
           <label className="terms-label">
             {t("settings.termTitle")}
             <small>

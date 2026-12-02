@@ -94,7 +94,7 @@ async def test_formal_task_freezes_language_versions_and_rejects_mismatch(factor
         yield 'Memory is important.'
     monkeypatch.setattr(AliyunProvider,'translate_stream',mock_mt)
     with factory() as db:
-        session = seed(db,mode='real');session.target_language='en'
+        session = seed(db,mode='real');session.target_language='en';session.target_languages=['en']
         db.get(User,'alice').settings={'target_language':'ja','terms':TERMS};db.commit()
         save_final(db,'lesson','stream','s',2,'기억은 중요합니다.',0,1500)
         source=db.query(SegmentRevision).one()
@@ -105,6 +105,7 @@ async def test_formal_task_freezes_language_versions_and_rejects_mismatch(factor
         with pytest.raises(ValueError,match='语言或原文版本'):await translate(db,task)
         assert calls == []
         task.payload=original_payload
+        task.status='running'  # This test invokes the translation handler after its normal claim boundary.
         await translate(db,task)
         assert len(calls)==1 and calls[0][0]=='기억은 중요합니다.'
         assert calls[0][1]['target_lang']=='English'
@@ -137,7 +138,7 @@ def test_cache_digest_and_reuse_are_language_specific():
 
 def test_exports_use_session_language_not_latest_preference(client,factory):
     with factory() as db:
-        session=seed(db,mode='real');session.target_language='en';db.commit()
+        session=seed(db,mode='real');session.target_language='en';session.target_languages=['en'];db.commit()
         save_final(db,'lesson','stream','s',1,'기억은 중요합니다.',0,1500,translation='Memory is important.')
     client.patch('/api/settings',json={'target_language':'ja'})
     for fmt in ('md','txt'):
@@ -160,7 +161,7 @@ async def test_failed_non_chinese_translation_preserves_official_source(factory,
         yield ''
     monkeypatch.setattr(AliyunProvider,'translate_stream',broken)
     with factory() as db:
-        row=seed(db,mode='real');row.target_language='ja';db.commit()
+        row=seed(db,mode='real');row.target_language='ja';row.target_languages=['ja'];db.commit()
         save_final(db,'lesson','stream','s',1,'한국어 원문 English evidence.',0,1000)
         task=db.query(ProcessingTask).filter_by(kind='translate').one()
         with pytest.raises(ProviderError):await translate(db,task)

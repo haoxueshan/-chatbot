@@ -3,7 +3,7 @@ from html import escape
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
-from app.schemas.sessions import CreateSession, ExportRequest
+from app.schemas.sessions import CreateSession, ExportRequest, SessionTargets
 from typing import Literal
 from pydantic import BaseModel, Field
 from sqlalchemy import or_
@@ -12,11 +12,11 @@ from app.api.auth import current_user
 from app.config import settings
 from app.db import get_db
 from app.models import User, Session, SegmentRevision, Translation, Event, Stage, AudioAsset, RecognitionStream, Chunk, Chat, Citation, ProcessingTask, Outbox, Fact, ActionItem, Document
-from app.services.events import latest_segments, serialize_segment, enqueue, emit, unconfirmed_segments
+from app.services.events import latest_segments, serialize_segment, serialize_segments, enqueue, emit, unconfirmed_segments, lock_transcript_session
 from app.services.timing import captured_duration_ms
 from app.services.retired_tasks import RETIRED_TASK_KIND
 from app.schemas.stages import stage_text
-from app.services.translation_languages import target_code, LANGUAGES
+from app.services.translation_languages import default_target_codes, legacy_target, requested_target_codes, SupportedTargetLanguage, LANGUAGES
 from app.services.session_folders import FolderSelection, lock_owner, owned_folder
 
 router = APIRouter(prefix='/api/sessions', tags=['Sessions'])
@@ -39,7 +39,9 @@ def stage_dict(row,current_versions=None):
 def session_dict(db, row, detail=False):
     audio = db.query(AudioAsset).filter_by(session_id=row.id).all()
     result = {'id':row.id,'folder_id':row.folder_id,'title':row.title,'kind':row.kind,'mode':row.mode,'status':row.status,
-      'target_language':row.target_language, 'retain_audio':row.retain_audio,'created_at':row.created_at.isoformat(),'duration_ms':row.duration_ms,
+      'target_language':legacy_target(row.target_languages), 'target_languages':row.target_languages,
+      'target_languages_locked':row.target_languages_locked,
+      'retain_audio':row.retain_audio,'created_at':row.created_at.isoformat(),'duration_ms':row.duration_ms,
       'asr_profile_id':row.asr_profile_id,'asr_snapshot':row.asr_snapshot,
       'event_seq':row.event_seq,'active_stream_id':row.active_stream_id,'captured_ms':captured_duration_ms(db,row.id),
       'audio_status':'available' if any(a.status=='ready' for a in audio) else ('recording' if any(a.status=='writing' for a in audio) else 'not_saved')}
@@ -56,7 +58,7 @@ def session_dict(db, row, detail=False):
         result['speaker_names']=(owner.settings or {}).get('speaker_maps',{}).get(row.id,{}) if owner else {}
         current_segments=latest_segments(db,row.id)
         current_versions={s.sentence_id:s.source_revision for s in current_segments}
-        result['segments'] = [serialize_segment(db,s) for s in current_segments]
+        result['segments'] = serialize_segments(db,row,current_segments)
         result['unconfirmed_segments'] = unconfirmed_segments(db,row.id)
         result['stages'] = [stage_dict(s,current_versions) for s in db.query(Stage).filter_by(session_id=row.id).order_by(Stage.created_at).all()]
         result['gaps'] = [e.payload for e in db.query(Event).filter_by(session_id=row.id,type='capture.gap').order_by(Event.event_seq).all()]
@@ -85,12 +87,15 @@ def list_sessions(q: str = Query('',max_length=250), user: User = Depends(curren
 
 
 @router.post('',status_code=201)
-def create_session(body: CreateSession,user: User=Depends(current_user),db:DBSession=Depends(get_db)):
-    requested=body.target_language if 'target_language' in body.model_fields_set else (user.settings or {}).get('target_language','zh-CN')
-    try:language=target_code(requested)
+def create_session(body: CreateSession,user: User=Depends(current_user),db:DBSession=Depends(get_db),
+                   subtitle_protocol: int = Query(1, ge=1, le=2)):
+    try:languages=requested_target_codes(body, lambda: default_target_codes(user.settings or {}))
     except ValueError as exc:raise HTTPException(422,detail=str(exc))
-    if body.mode=='demo' and language!='zh-CN':
+    require_subtitle_protocol(languages, subtitle_protocol)
+    if body.mode=='demo' and languages!=['zh-CN'] and subtitle_protocol == 1:
         raise HTTPException(422,detail={'code':'demo_language_unsupported','message':'模拟演示仅支持简体中文；其他目标语言请选择真实模式。'})
+    if body.mode=='demo' and languages!=['zh-CN'] and not settings.multilingual_subtitles_enabled:
+        raise HTTPException(409, detail={'code':'multilingual_subtitles_disabled','message':'多语言字幕尚未启用'})
     if body.folder_id is not None:
         # Serialize with folder deletion and validate ownership before insertion.
         lock_owner(db, user.id)
@@ -101,7 +106,8 @@ def create_session(body: CreateSession,user: User=Depends(current_user),db:DBSes
         profile,asr_snapshot=select(db,user,body.asr_profile_id)
         body.asr_profile_id=profile.id
     else:body.asr_profile_id=None
-    row = Session(user_id=user.id,**{**body.model_dump(),'target_language':language})
+    row = Session(user_id=user.id,**{**body.model_dump(),'target_languages':languages,
+                                   'target_language':legacy_target(languages) or ''})
     row.asr_snapshot=asr_snapshot
     db.add(row);db.commit()
     return session_dict(db,row)
@@ -120,8 +126,47 @@ def move_session(session_id: str, body: FolderSelection, user: User = Depends(cu
 
 
 @router.get('/{session_id}')
-def get_session(session_id:str,user:User=Depends(current_user),db:DBSession=Depends(get_db)):
-    return session_dict(db,owned_session(db,session_id,user.id),True)
+def get_session(session_id:str,user:User=Depends(current_user),db:DBSession=Depends(get_db),
+                subtitle_protocol: int = Query(1, ge=1, le=2)):
+    row = owned_session(db,session_id,user.id)
+    require_subtitle_protocol(row.target_languages, subtitle_protocol, writing=False)
+    return session_dict(db,row,True)
+
+
+def require_subtitle_protocol(languages, protocol, *, writing=True):
+    if len(languages) == 1:
+        return
+    if protocol != 2:
+        raise HTTPException(409, detail={'code':'subtitle_protocol_required','message':'此会话需要新版字幕工作台'})
+    if writing and not settings.multilingual_subtitles_enabled:
+        raise HTTPException(409, detail={'code':'multilingual_subtitles_disabled','message':'多语言字幕尚未启用'})
+
+
+@router.patch('/{session_id}/target-languages')
+def change_session_targets(session_id: str, body: SessionTargets, user: User=Depends(current_user),
+                           db: DBSession=Depends(get_db), subtitle_protocol: int = Query(1, ge=1, le=2)):
+    # Capture preparation and language configuration share the owner lock.
+    lock_owner(db, user.id)
+    row = owned_session(db, session_id, user.id)
+    row = lock_transcript_session(db, row.id)
+    if row is None:
+        raise HTTPException(404, detail={'code': 'not_found', 'message': '会话不存在'})
+    prevent_active(row)
+    try:
+        languages = requested_target_codes(body, lambda: row.target_languages)
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    if row.target_languages_locked and languages != row.target_languages:
+        raise HTTPException(409, detail={'code':'translation_targets_locked','message':'首次录音后翻译目标已固定'})
+    require_subtitle_protocol(languages, subtitle_protocol)
+    if row.mode == 'demo' and languages != ['zh-CN'] and (
+        subtitle_protocol == 1 or not settings.multilingual_subtitles_enabled
+    ):
+        raise HTTPException(422, detail={'code':'demo_language_unsupported','message':'旧版演示仅支持简体中文'})
+    row.target_languages = languages
+    row.target_language = legacy_target(languages) or ''
+    db.commit()
+    return session_dict(db, row, True)
 
 
 def prevent_active(row):
@@ -226,13 +271,55 @@ def map_speaker(session_id:str,body:dict,user:User=Depends(current_user),db:DBSe
     db.commit();return {'mapping':speakers[session_id]}
 
 
-def export_text(db,row,markdown=True):
-    lines=[('# ' if markdown else '')+row.title, f'模式：{"模拟演示" if row.mode=="demo" else "真实识别"}', f'字幕翻译目标语言：{LANGUAGES[target_code(row.target_language)]["label"]}', '']
-    for s in latest_segments(db,row.id):
-        d=serialize_segment(db,s)
-        time=f'{s.start_ms//60000:02}:{s.start_ms//1000%60:02}–{s.end_ms//60000:02}:{s.end_ms//1000%60:02}'
-        lines.extend([f'{"## " if markdown else ""}{time} · 来源版本 {s.source_revision}',s.text,d['translation'] or '（译文处理中）',''])
-    current_versions={s.sentence_id:s.source_revision for s in latest_segments(db,row.id)}
+def export_languages(row, requested, include_source):
+    languages = list(row.target_languages) if requested is None else list(dict.fromkeys(requested))
+    if any(code not in row.target_languages for code in languages) or not (include_source or languages):
+        raise HTTPException(422, detail={'code': 'invalid_export_scope', 'message': '请选择原文或本会话配置的译文语言'})
+    return languages
+
+
+def export_time(start, end=None):
+    def stamp(ms):
+        return f'{ms // 60000:02}:{ms // 1000 % 60:02}'
+    return stamp(start) if end is None else f'{stamp(start)}–{stamp(end)}'
+
+
+def export_text(db, row, markdown=True, *, include_source=True, include_unconfirmed=False, target_languages=None):
+    languages = export_languages(row, target_languages, include_source)
+    heading = '## ' if markdown else ''
+    labels = ' / '.join(LANGUAGES[code]['label'] for code in languages) or '无'
+    lines = [('# ' if markdown else '') + row.title,
+             f'模式：{"模拟演示" if row.mode == "demo" else "真实识别"}', f'字幕翻译目标语言：{labels}', '']
+    sources = latest_segments(db, row.id)
+    segments = serialize_segments(db, row, sources)
+    timeline = [(s.start_ms, 1, s, data) for s, data in zip(sources, segments, strict=True)]
+    if include_source:
+        timeline.extend((s['start_ms'], 2, None, s) for s in unconfirmed_segments(db, row.id))
+    for event in db.query(Event).filter_by(session_id=row.id, type='capture.gap').order_by(Event.event_seq):
+        data = event.payload
+        timeline.append((data.get('start_ms') or data.get('end_ms') or 0, 0, None, data))
+    for start, kind, source, data in sorted(timeline, key=lambda item: item[:2]):
+        if kind == 0:
+            lines.extend([f'{heading}{export_time(start)} · 录音事件', data.get('message') or data.get('gap_kind') or '采集状态待确认', ''])
+            continue
+        if kind == 2:
+            end = data['end_ms'] if data.get('end_time_state') != 'unknown' else None
+            lines.append(f'{heading}{export_time(start, end)} · 识别未完成，待确认')
+            if include_unconfirmed:
+                lines.append(data['text'])
+            lines.append('')
+            continue
+        lines.append(f'{heading}{export_time(start, source.end_ms)} · 来源版本 {source.source_revision}')
+        if include_source:
+            lines.extend(['原文：', source.text])
+        for code in languages:
+            lane = data['translations'].get(code, {})
+            status = lane.get('status')
+            translated = lane.get('text') if status == 'final' else None
+            lines.extend([f'{LANGUAGES[code]["label"]}：',
+                          translated or ('（翻译失败）' if status == 'failed' else '（译文处理中）')])
+        lines.append('')
+    current_versions = {s.sentence_id: s.source_revision for s in sources}
     for stage in db.query(Stage).filter_by(session_id=row.id):
         if stage_dict(stage,current_versions)['superseded']:
             lines.append('【历史阶段：来源已更新，以下结论基于旧版本；请查看新版阶段及原句。】')
@@ -251,9 +338,13 @@ def export_text(db,row,markdown=True):
 
 
 @router.get('/{session_id}/export')
-def export(session_id:str,format:Literal['md','txt','pdf']='md',user:User=Depends(current_user),db:DBSession=Depends(get_db)):
+def export(session_id: str, format: Literal['md', 'txt', 'pdf'] = 'md', include_source: bool = True,
+           include_unconfirmed: bool = False,
+           include_translations: bool = True, target_languages: list[SupportedTargetLanguage] | None = Query(None),
+           user: User = Depends(current_user), db: DBSession = Depends(get_db)):
     row=owned_session(db,session_id,user.id)
-    content=export_text(db,row,format=='md')
+    content = export_text(db, row, format == 'md', include_source=include_source, include_unconfirmed=include_unconfirmed,
+                          target_languages=target_languages if include_translations else [])
     headers={'Content-Disposition':f'attachment; filename="classbridge-{row.id}.{format}"'}
     if format!='pdf': return Response(content,media_type='text/markdown' if format=='md' else 'text/plain',headers=headers)
     from app.services.exporting import render_pdf
@@ -263,7 +354,12 @@ def export(session_id:str,format:Literal['md','txt','pdf']='md',user:User=Depend
 @router.post('/{session_id}/exports',status_code=202)
 def queue_export(session_id:str,body:ExportRequest,user:User=Depends(current_user),db:DBSession=Depends(get_db)):
     row=owned_session(db,session_id,user.id)
-    task=enqueue(db,user.id,'export',f'export:{row.id}:{row.event_seq}:{body.format}',{'format':body.format},session_id=row.id)
+    requested = body.target_languages if 'target_languages' in body.model_fields_set else None
+    languages = export_languages(row, requested, body.include_source)
+    scope = f'{int(body.include_source)}:{int(body.include_unconfirmed)}:{",".join(languages)}'
+    payload = {'format': body.format, 'include_source': body.include_source,
+               'include_unconfirmed': body.include_unconfirmed, 'target_languages': languages}
+    task = enqueue(db, user.id, 'export', f'export:{row.id}:{row.event_seq}:{body.format}:{scope}', payload, session_id=row.id)
     db.commit();return {'task_id':task.id,'status':task.status}
 
 

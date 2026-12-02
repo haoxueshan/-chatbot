@@ -59,6 +59,8 @@ class LiveCapture:
         self.asr_enhancement={}
         self.ledger=AudioByteLedger();self.last_audio_at=None;self.level_window=deque(maxlen=50)
         self.target_language=None
+        self.target_languages=None
+        self.subtitle_protocol=2
         self.audio_queue_peak=0
         self.delivery=None;self.delivery_pending={};self.delivery_wakeup=asyncio.Event();self.delivery_failed=None
         self.archive_queue=deque();self.archive_bytes=0
@@ -148,11 +150,12 @@ class LiveCapture:
         if self.stopping:self.enter_phase('PROVIDER_FINISH')
 
     def capture_language(self):
-        if self.target_language is None:
-            from app.services.translation_languages import target_code
+        if self.target_languages is None and self.target_language is None:
+            from app.services.translation_languages import legacy_target
             with SessionLocal() as db:
                 row=db.get(Session,self.session_id)
-                self.target_language=target_code(row.target_language) if row else 'zh-CN'
+                self.target_languages=list(row.target_languages) if row else []
+                self.target_language=legacy_target(self.target_languages)
         return self.target_language
 
     async def send(self,payload):
@@ -335,6 +338,8 @@ class LiveCapture:
             from app.providers.asr.factory import create_asr_provider
             lock_owner(db,self.user_id)
             row=db.get(Session,self.session_id)
+            if len(row.target_languages)!=1 and (self.subtitle_protocol!=2 or not settings.multilingual_subtitles_enabled):
+                return {'code':'subtitle_protocol_required','message':'请使用已启用的新版字幕工作台开始此会话'}
             if row.status in ('preparing','recording','processing'):
                 return {'code':'session_active','message':'会话正在另一连接中录音'}
             if db.query(ProcessingTask).filter(ProcessingTask.session_id==row.id,ProcessingTask.kind=='reprocess',ProcessingTask.status.in_(['pending','retry','running'])).first():
@@ -358,7 +363,8 @@ class LiveCapture:
                 return {'code':'application_duration_limit','message':'此会话已达到105分钟应用限制，请创建新会话'}
             stream_id=uid()
             prepared=dict(stream_id=stream_id,mode=row.mode,offset=row.duration_ms,request_id=request_id,
-                target_language=row.target_language,captured_before=captured_before,asr_provider=provider,
+                target_languages=list(row.target_languages),
+                target_language=row.target_language or None,captured_before=captured_before,asr_provider=provider,
                 asr_snapshot=snapshot,effective_asr=effective,capture_preferences=dict(preferences))
             stream=RecognitionStream(id=stream_id,session_id=row.id,status='preparing',offset_ms=row.duration_ms,mode=row.mode,asr_snapshot=snapshot)
             db.add(stream);db.flush();row.active_stream_id=stream_id;row.status='preparing'
@@ -417,7 +423,7 @@ class LiveCapture:
                 prepared["offset"]=offset
                 stream=db.get(RecognitionStream,self.stream_id)
                 stream.status='active';stream.offset_ms=offset;stream.created_at=datetime.now(timezone.utc)
-                row.status='recording';row.duration_ms=offset
+                row.status='recording';row.duration_ms=offset;row.target_languages_locked=True
                 emit(db,row,'session.state',state='recording',status='recording',ready=True,request_id=self.request_id,
                      audio_runtime=self.audio_runtime,
                      offset_ms=offset,captured_ms=self.captured_before,asr_language_mode=self.asr_language_mode,asr_acoustic_profile=self.asr_acoustic_profile,asr_enhancement=self.asr_enhancement,
@@ -535,6 +541,10 @@ class LiveCapture:
                 'asr_model':(self.asr_snapshot or {}).get('model_id'),
                 'effective_language_hints':list((self.asr_snapshot or {}).get('effective',{}).get('language_hints',
                     (self.asr_snapshot or {}).get('language_hints')) or []),
+                'effective_language_hints_source':self.effective_asr.language_hints_source if self.effective_asr else None,
+                'asr_unconfirmed_sentences':len(self.unconfirmed),
+                **{key:self.asr_metrics.get(key) for key in ('asr_finish_sent','asr_task_finished','asr_results_drained',
+                    'asr_final_validated','asr_final_rejected','asr_protocol_errors')},
                 'finalization_active':list(dict.fromkeys([*([self.finalization_phase] if self.finalization_phase else []),
                     *(['SOURCE_COMMIT'] if self.stopping and self.source_commit_active else [])])),
                 'effective_vad':{k:(self.asr_snapshot or {}).get('effective',{}).get(k) for k in
@@ -558,7 +568,7 @@ class LiveCapture:
                     settings.processing_backlog_degraded,settings.processing_backlog_hard_limit),
                 **{key:self.asr_metrics.get(key,0) for key in ('asr_result_queue_size','asr_result_queue_peak',
                     'asr_partial_received','asr_partial_coalesced',
-                    'asr_partial_consumed','asr_final_received','asr_final_committed','asr_result_queue_blocked_ms')},
+                    'asr_partial_consumed','asr_final_received','asr_final_consumed','asr_final_committed','asr_result_queue_blocked_ms')},
                 **{key:self.asr_metrics.get(key) for key in ('asr_result_queue_wait_p95_ms','asr_result_consume_ms','asr_result_consume_p95_ms',
                     'capture_db_operation_ms','capture_db_operation_p95_ms','capture_db_lock_wait_ms',
                     'source_lookup_ms','source_lookup_p95_ms','source_commit_ms')},
@@ -694,6 +704,15 @@ class LiveCapture:
     def trim_source_cache(self):
         self.hypotheses.trim()
 
+    def asr_finalization_code(self):
+        """A clean provider shutdown can leave source hypotheses unconfirmed."""
+        if self.unconfirmed and not self.failure_reported and all(
+            self.asr_metrics.get(key) is True
+            for key in ('asr_finish_sent', 'asr_task_finished', 'asr_results_drained')
+        ):
+            return 'asr_final_missing'
+        return None
+
     async def consume(self,event):
         from app.services.transcript_processor import normalize_update,lookup_transcript,persist_final_update
         from app.providers.errors import ProviderError
@@ -721,6 +740,7 @@ class LiveCapture:
         if not allowed:return
         if saved_revision is not None:
             self.current_revisions[sid]=saved_revision;self.finalized.add(sid);self.trim_source_cache()
+            self.unconfirmed.pop(sid,None)
             if not final:return
         if duplicate:return
         if saved_revision is not None and final and not allow_revision:
@@ -760,6 +780,7 @@ class LiveCapture:
                 latency={'source_first_ms':max(0,int((self.first_seen[sid]-self.started)*1000)-int(event.get('start_ms') or 0))})
 
     async def demo(self):
+        from app.data.demo_translations import DEMO_TRANSLATIONS
         for i,(original,translation) in enumerate(DEMO_SENTENCES):
             if self.stopping:break
             sid=f'{self.stream_id}:{i}';start=self.offset+i*7000;end=start+6200
@@ -767,7 +788,10 @@ class LiveCapture:
             await self.transient('transcript.partial',sentence_id=sid,source_revision=1,translation_revision=0,start_ms=start,end_ms=end,text=original[:len(original)//2],status='partial')
             await asyncio.sleep(1.3)
             with SessionLocal() as db:
-                save_final(db,self.session_id,self.stream_id,sid,2,original,start,end,translation=translation,
+                session=db.get(Session,self.session_id)
+                translations={code:translation if code=='zh-CN' else DEMO_TRANSLATIONS[code][i]
+                              for code in session.target_languages} if session else {}
+                save_final(db,self.session_id,self.stream_id,sid,2,original,start,end,translation=translations,
                   latency={'source_first_ms':0,'source_final_ms':650,'translation_first_ms':650,'translation_final_ms':1300,'synthetic':True})
             self.unconfirmed.pop(sid,None)
             await asyncio.sleep(1.6)
@@ -810,6 +834,7 @@ class LiveCapture:
                             self.asr_metrics['asr_result_consume_ms']=round(elapsed,2)
                             ordered=sorted(consume_samples)
                             self.asr_metrics['asr_result_consume_p95_ms']=round(ordered[min(len(ordered)-1,int(len(ordered)*.95))],2)
+                    self.asr_metrics['asr_results_drained'] = True
                 processing=asyncio.create_task(recognize())
                 workers=[t for t in (periodic,health,maintenance,archive,self.delivery) if t]
                 done,_=await asyncio.wait([processing,*workers],return_when=asyncio.FIRST_COMPLETED)
@@ -910,6 +935,8 @@ class LiveCapture:
                 self.asr_metrics['unsent_pcm_bytes']=max(0,self.outstanding_bytes()-self.asr_metrics.get('uncertain_delivery_pcm_bytes',0))
                 final_diagnostics={**self.diagnostics(),'capture_state':'STOPPED','finalization_phase':'DONE',
                     'asr_state':'FAILED' if self.failure_reported else 'CLOSED'}
+                finalization_code = self.asr_finalization_code()
+                empty_finals = {f'{self.stream_id}:{sid}' for sid in self.asr_metrics.empty_final_sentence_ids}
                 def finalize():
                     with SessionLocal() as db:
                         row=db.get(Session,self.session_id)
@@ -919,7 +946,17 @@ class LiveCapture:
                         if stream:stream.status='stopped' if self.ready else 'cancelled';stream.ended_ms=self.offset+elapsed
                         if row and row.active_stream_id==self.stream_id:
                             row.duration_ms=max(row.duration_ms,self.offset+elapsed)
-                            for snapshot in self.unconfirmed.values():save_interrupted(db,row.id,self.stream_id,snapshot)
+                            interrupted_count = empty_final_count = 0
+                            for snapshot in self.unconfirmed.values():
+                                empty_final = snapshot['sentence_id'] in empty_finals
+                                if finalization_code:
+                                    snapshot = {**snapshot, 'reason_code': 'asr_empty_final' if empty_final else finalization_code}
+                                if save_interrupted(db,row.id,self.stream_id,snapshot) is not None:
+                                    interrupted_count += 1
+                                    empty_final_count += empty_final
+                            final_diagnostics.update(asr_unconfirmed_sentences=interrupted_count,
+                                asr_empty_final_unconfirmed_sentences=empty_final_count,
+                                asr_finalization_code=finalization_code if interrupted_count else None)
                             if self.outstanding_bytes():
                                 from app.services.capture_incidents import fields
                                 payload=emit(db,row,'capture.gap',stream_id=self.stream_id,status='gap',
@@ -991,7 +1028,8 @@ class LiveCapture:
 
 
 @router.websocket('/ws/sessions/{session_id}')
-async def websocket_session(ws:WebSocket,session_id:str,after_seq:int=0):
+async def websocket_session(ws:WebSocket,session_id:str,after_seq:int=0,subtitle_protocol:int=1):
+    from app.services.translation_languages import legacy_target
     origin=ws.headers.get('origin','').rstrip('/')
     if origin not in settings.origins:
         logger.warning('websocket_rejected code=origin_forbidden origin=%r',origin[:256])
@@ -1000,22 +1038,26 @@ async def websocket_session(ws:WebSocket,session_id:str,after_seq:int=0):
     def authorize():
         with SessionLocal() as db:
             user=authenticate_cookie(db,cookie)
-            if not user:return None,None
+            if not user:return None,None,None
             row=db.get(Session,session_id)
-            return user.id,row.mode if row and row.user_id==user.id else None
+            if not row or row.user_id!=user.id:return user.id,None,None
+            return user.id,row.mode,list(row.target_languages)
 
-    user_id,mode=await blocking_call(authorize)
+    user_id,mode,languages=await blocking_call(authorize)
     if mode is None:
         code='authentication_required' if user_id is None else 'session_not_accessible'
         logger.warning('websocket_rejected code=%s origin=%r',code,origin[:256])
         await ws.close(code=4401 if user_id is None else 4404,reason=code);return
+    if len(languages)!=1 and subtitle_protocol!=2:
+        await ws.close(code=4409,reason='subtitle_protocol_required');return
     await ws.accept()
     if session_id in connections:
         old=connections[session_id]
         await old.gap('新连接替代旧连接，未提交音频无法重放',None)
         await old.stop()
         with contextlib.suppress(Exception):await old.ws.close(code=4001,reason='Replaced by new connection')
-    capture=LiveCapture(ws,session_id,user_id);capture.mode=mode;connections[session_id]=capture
+    capture=LiveCapture(ws,session_id,user_id);capture.mode=mode;capture.subtitle_protocol=subtitle_protocol
+    connections[session_id]=capture
 
     async def publisher():
         seq=max(0,after_seq)
@@ -1024,26 +1066,38 @@ async def websocket_session(ws:WebSocket,session_id:str,after_seq:int=0):
                 with SessionLocal() as db:
                     events=db.query(Event).filter(Event.session_id==session_id,Event.event_seq>seq,
                         Event.type.notin_([RETIRED_EVENT_TYPE,'translation.partial'])).order_by(Event.event_seq).limit(500).all()
-                    return [(e.event_seq,e.payload) for e in events]
+                    singleton=legacy_target(languages)
+                    result=[]
+                    for event in events:
+                        payload=event.payload
+                        if (not payload.get('target_language') and singleton and
+                            (event.type in ('translation.started','translation.final') or
+                             (event.type=='processing.failed' and payload.get('task_kind')=='translate'))):
+                            # Old rows omitted the language. Immutable, singleton session metadata
+                            # gives a reliable tag without rewriting the event log.
+                            payload={**payload,'target_language':singleton}
+                        result.append((event.event_seq,payload))
+                    return result
             for number,payload in await blocking_call(read_events):
                 await capture.send_persisted(payload)
                 seq=number
             await asyncio.sleep(.12)
 
     def read_status():
-        from app.services.translation_languages import target_code
         with SessionLocal() as db:
             row=db.get(Session,session_id)
             if not row or row.user_id!=user_id:return None,None
-            return row.status,target_code(row.target_language)
+            return row.status,list(row.target_languages)
 
     sender=None
     try:
-        status,capture.target_language=await blocking_call(read_status)
+        status,capture.target_languages=await blocking_call(read_status)
         if status is None:
             await ws.close(code=4404,reason='session_not_accessible');return
+        capture.target_language=legacy_target(capture.target_languages)
         sender=asyncio.create_task(publisher())
-        await capture.transient('session.state',state=status,status=status,recovered=True,message='记录已恢复；麦克风需手动开启')
+        await capture.transient('session.state',state=status,status=status,recovered=True,target_languages=capture.target_languages,
+                                message='记录已恢复；麦克风需手动开启')
         while True:
             receiving=asyncio.create_task(ws.receive())
             try:

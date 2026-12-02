@@ -1,19 +1,35 @@
 """Atomic stable versions, durable event sequence and transactional task outbox."""
-from sqlalchemy import select
+from collections import defaultdict
+from sqlalchemy import select, update
+from sqlalchemy.orm.attributes import set_committed_value
 from app.models import Session, Event, SegmentRevision, Translation, ProcessingTask, Outbox, uid
 from app.services import translation_dispatch  # register commit/rollback hooks
+from app.services.translation_languages import legacy_target, task_target, translation_task_key
+
+
+def lock_transcript_session(db, session_id):
+    # SQLite has no SELECT FOR UPDATE. Acquire its writer lock before checking
+    # the current version so a separately running API or worker cannot change it.
+    if db.get_bind().dialect.name == 'sqlite':
+        db.execute(update(Session).where(Session.id == session_id).values(event_seq=Session.event_seq))
+    return db.execute(select(Session).where(Session.id == session_id).with_for_update()
+                      .execution_options(populate_existing=True)).scalar_one_or_none()
 
 
 def emit(db, session, event_type, **fields):
-    # Locking session makes seq allocation safe between websocket and worker processes.
-    session = db.execute(select(Session).where(Session.id == session.id).with_for_update()).scalar_one()
-    db.refresh(session)
-    session.event_seq += 1
+    # Increment in the database so concurrent workers cannot allocate the same sequence.
+    sequence = db.execute(update(Session).where(Session.id == session.id)
+                          .values(event_seq=Session.event_seq + 1)
+                          .execution_options(synchronize_session=False)
+                          .returning(Session.event_seq)).scalar_one()
+    set_committed_value(session, 'event_seq', sequence)
     event_id = uid()
-    payload = {'type':event_type,'event_id':event_id,'event_seq':session.event_seq,
+    payload = {'type':event_type,'event_id':event_id,'event_seq':sequence,
                'session_id':session.id,'stream_id':session.active_stream_id,
-               'mode':session.mode,'target_language':session.target_language, **fields}
-    db.add(Event(id=event_id, session_id=session.id,event_seq=session.event_seq,type=event_type,payload=payload))
+               'mode':session.mode,'target_language':legacy_target(session.target_languages), **fields}
+    if event_type=='session.state':
+        payload['target_languages']=list(session.target_languages)
+    db.add(Event(id=event_id, session_id=session.id,event_seq=sequence,type=event_type,payload=payload))
     db.flush()
     return payload
 
@@ -38,24 +54,81 @@ def latest_segments(db, session_id):
     return sorted((r for r in latest.values() if r.status=='final'),key=lambda r:(r.start_ms,r.sentence_id))
 
 
-def serialize_segment(db, row):
-    language=db.get(Session,row.session_id).target_language
-    translation = db.query(Translation).filter_by(segment_id=row.id,target_language=language).order_by(Translation.translation_revision.desc()).first()
-    task=db.query(ProcessingTask).filter_by(idempotency_key=f'translate:{row.id}').first() if not translation else None
-    failed=task if task and task.status=='failed' else None
-    translation_status='final' if translation else 'failed' if failed else 'translating' if task and task.status=='running' else 'pending'
-    return {'target_language':language,'sentence_id':row.sentence_id,'stream_id':row.stream_id,'source_revision':row.source_revision,
-            'translation_revision':translation.translation_revision if translation else 0,
+def serialize_segment(db, row, *, session=None, snapshots=None):
+    if session is None:
+        session=db.get(Session,row.session_id)
+    language=legacy_target(session.target_languages)
+    translations=segment_translations(db,row,session) if snapshots is None else snapshots
+    selected=translations.get(language, {})
+    return {'target_language':language,'translations':translations,
+            'sentence_id':row.sentence_id,'stream_id':row.stream_id,'source_revision':row.source_revision,
+            'translation_revision':selected.get('translation_revision',0),
             'start_ms':row.start_ms,'end_ms':row.end_ms,'text':row.text,
-            'translation':translation.text if translation else '', 'status':('retired' if row.status=='retired' else 'final' if translation else 'translating'),
+            'translation':selected.get('text',''),
+            'status':('translating' if language and row.status=='final' and selected.get('status')!='final' else row.status),
             'source_status':row.status,'source_final':row.status=='final',
-            'translation_status':translation_status,'translation_final':bool(translation),
-            'translation_error':failed.error if failed else None,
-            'mode':row.mode,'speaker':row.speaker,'latency':row.latency,'provenance':row.provenance}
+            'translation_status':selected.get('status'),'translation_final':selected.get('status')=='final',
+            'translation_error':selected.get('error'),
+            'mode':row.mode,'speaker':row.speaker,'latency':selected.get('latency') or row.latency,'provenance':row.provenance}
+
+
+def serialize_segments(db, session, rows):
+    """Batch snapshot dependencies so a history refresh does not query per language or row."""
+    if not rows:
+        return []
+    translations, tasks = defaultdict(list), defaultdict(list)
+    ids = [row.id for row in rows]
+    if session.target_languages:
+        for start in range(0,len(ids),400):
+            group = ids[start:start+400]
+            for item in db.query(Translation).filter(Translation.segment_id.in_(group)).order_by(
+                Translation.translation_revision.desc()
+            ):
+                translations[item.segment_id].append(item)
+            keys = [key for sid in group for key in (
+                f'translate:{sid}', *(translation_task_key(sid, code) for code in session.target_languages)
+            )]
+            for offset in range(0,len(keys),800):
+                for task in db.query(ProcessingTask).filter(ProcessingTask.idempotency_key.in_(keys[offset:offset+800])):
+                    tasks[task.payload.get('segment_id')].append(task)
+    return [serialize_segment(db,row,session=session,snapshots=serialize_translation_snapshots(
+        row,session,translations[row.id],tasks[row.id])) for row in rows]
+
+
+def segment_translations(db, row, session):
+    return serialize_translation_snapshots(
+        row, session,
+        db.query(Translation).filter_by(segment_id=row.id).order_by(Translation.translation_revision.desc()),
+        db.query(ProcessingTask).filter(ProcessingTask.idempotency_key.in_([
+            f'translate:{row.id}', *(translation_task_key(row.id, code) for code in session.target_languages)
+        ])),
+    )
+
+
+def serialize_translation_snapshots(row, session, translations, tasks):
+    by_language, pending = {}, {}
+    for translation in translations:
+        if translation.source_revision == row.source_revision and translation.status == 'final':
+            by_language.setdefault(translation.target_language, translation)
+    for task in tasks:
+        language = task_target(task, session, row.id)
+        if (language and task.payload.get('source_revision', row.source_revision) == row.source_revision
+                and (language not in pending or task.idempotency_key == f'translate:{row.id}')):
+            pending[language] = task
+    result={}
+    for language in session.target_languages:
+        final, task = by_language.get(language), pending.get(language)
+        status = ('final' if final else 'failed' if task and task.status=='failed'
+                  else 'translating' if task and task.status=='running' else 'pending')
+        result[language] = dict(target_language=language,source_revision=row.source_revision,
+            translation_revision=final.translation_revision if final else 0,
+            text=final.text if final else '',status=status,error=task.error if status=='failed' else None,
+            latency=(task.result or {}).get('latency') if task else None)
+    return result
 
 
 def save_final(db, session_id, stream_id, sentence_id, revision, text, start_ms, end_ms, translation=None, latency=None, provenance='realtime', force=False, commit=True):
-    session = db.execute(select(Session).where(Session.id == session_id).with_for_update()).scalar_one_or_none()
+    session = lock_transcript_session(db, session_id)
     if not session or (not force and session.active_stream_id != stream_id): return None
     old = db.query(SegmentRevision).filter_by(session_id=session_id,sentence_id=sentence_id).order_by(SegmentRevision.source_revision.desc()).first()
     if old and revision <= old.source_revision: return None
@@ -66,34 +139,38 @@ def save_final(db, session_id, stream_id, sentence_id, revision, text, start_ms,
     payload = emit(db,session,'transcript.final',sentence_id=sentence_id,stream_id=stream_id,
                   source_revision=revision,translation_revision=0,start_ms=start_ms,end_ms=end_ms,text=text,status='final',latency=latency or {})
     enqueue(db,session.user_id,'index_segment',f'index:{row.id}',{'segment_id':row.id},session_id=session_id)
-    if translation is not None:
-        save_translation(db,row.id,translation)
-    else:
-        task_payload={'segment_id':row.id,'source_revision':revision,'target_language':session.target_language}
-        task=enqueue(db,session.user_id,'translate',f'translate:{row.id}',task_payload,session_id=session_id)
+    ready = translation if isinstance(translation, dict) else (
+        {legacy_target(session.target_languages): translation} if translation is not None else {})
+    for language in session.target_languages:
+        if language in ready:
+            save_translation(db,row.id,ready[language],target_language=language)
+            continue
+        task_payload={'segment_id':row.id,'source_revision':revision,'target_language':language}
+        task=enqueue(db,session.user_id,'translate',translation_task_key(row.id,language),task_payload,session_id=session_id)
         # A final translation has at most one paid attempt.
         task.max_attempts=1
     session.duration_ms = max(session.duration_ms,end_ms)
+    session.target_languages_locked = True
     if commit:db.commit()
     return payload
 
 
-def save_translation(db, segment_id, text, revision=1, *, target_language=None):
+def save_translation(db, segment_id, text, revision=1, *, target_language=None, latency=None):
     row = db.get(SegmentRevision,segment_id)
     if not row: return None
-    from app.services.translation_languages import target_code
-    session=db.execute(select(Session).where(Session.id==row.session_id).with_for_update()).scalar_one()
-    language=target_code(session.target_language)
-    if target_language is not None and target_language!=language:raise ValueError('译文目标语言与会话不一致')
+    session = lock_transcript_session(db, row.session_id)
+    if not session: return None
+    language=target_language if target_language is not None else legacy_target(session.target_languages)
+    if language not in session.target_languages:raise ValueError('译文目标语言与会话不一致')
     latest = db.query(SegmentRevision).filter_by(session_id=row.session_id,sentence_id=row.sentence_id).order_by(SegmentRevision.source_revision.desc()).first()
     if latest.id != row.id or latest.status!='final': return None
-    previous = db.query(Translation).filter_by(segment_id=row.id).order_by(Translation.translation_revision.desc()).first()
+    previous = db.query(Translation).filter_by(segment_id=row.id,target_language=language).order_by(Translation.translation_revision.desc()).first()
     if previous and previous.translation_revision >= revision: return None
     db.add(Translation(segment_id=row.id,source_revision=row.source_revision,translation_revision=revision,text=text,mode=row.mode,target_language=language))
     session = db.get(Session,row.session_id)
     return emit(db,session,'translation.final',sentence_id=row.sentence_id,stream_id=row.stream_id,
                 source_revision=row.source_revision,translation_revision=revision,start_ms=row.start_ms,end_ms=row.end_ms,
-                text=row.text,translation=text,status='final',latency=row.latency)
+                text=row.text,translation=text,status='final',target_language=language,latency=latency if latency is not None else row.latency)
 
 
 def save_interrupted(db, session_id, stream_id, snapshot):

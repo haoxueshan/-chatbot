@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AudioCapture, audioBufferFits, type AudioInputOptions, type AudioQuality, type AppliedAudioSettings } from "./audio";
 import { connectLive, type ConnectionState } from "./liveConnection";
 import { isCurrentCaptureEvent } from "./captureEvents";
-import { applyEvent, initialTranscript, orderedSegments } from "./events";
+import { applyEvent, initialTranscript, mergeTranscriptSnapshot, orderedSegments, withTargetLanguages } from "./events";
+import { sessionTargetLanguages } from "./translationLanguages";
 import type { BridgeEvent, Session } from "./types";
 import type { CaptureHealth } from "./captureHealth";
 import { captureLifecycle } from "./captureLifecycle";
@@ -16,7 +17,7 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
   const lostIncident=useRef<{incident_id:string;capture_id:string}|null>(null);
   const captureFailed=useRef(false);
   const [transcript, setTranscript] = useState(() =>
-    initialTranscript(session.id, session.segments, session.unconfirmed_segments, session.target_language),
+    initialTranscript(session.id, session.segments, session.unconfirmed_segments, sessionTargetLanguages(session)),
   );
   const [translationTarget, setTranslationTarget] = useState<Session["target_language"]>();
   const [connection, setConnection] = useState<ConnectionState>("connecting");
@@ -147,28 +148,27 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
       total.current = session.captured_ms ?? session.duration_ms;
       setElapsed(total.current);
     }
-    for (const segment of [...(session.unconfirmed_segments || []), ...(session.segments || [])]) {
-      if (segment.latency && Object.keys(segment.latency).length)
-        setLatency(segment.latency);
-      setTranscript((old) => {
-        const event = {
-          ...segment,
-          session_id: session.id,
-          event_id: `snapshot:${segment.stream_id}:${segment.source_status}:${segment.sentence_id}:${segment.source_revision}:${segment.translation_revision}:${session.event_seq || 0}`,
-          event_seq: 0,
-          snapshot_seq: session.event_seq || 0,
-          type: segment.source_status === "interrupted" ? "transcript.interrupted" : "segment.updated",
-          translation: segment.translation || undefined,
-        };
-        return applyEvent(old, event);
-      });
+    const snapshot = [...(session.unconfirmed_segments || []), ...(session.segments || [])];
+    for (let index = snapshot.length - 1; index >= 0; index--) {
+      const current = snapshot[index].latency;
+      if (current && Object.keys(current).length) {
+        setLatency(current);
+        break;
+      }
     }
-  }, [session.captured_ms, session.duration_ms, session.segments, session.unconfirmed_segments, session.event_seq]);
+    setTranscript(previous => {
+      const observed = session.event_seq ?? 0;
+      const next = observed >= previous.controlSeq
+        ? withTargetLanguages(previous, sessionTargetLanguages(session)) : previous;
+      return mergeTranscriptSnapshot(next, snapshot, observed);
+    });
+  }, [session.captured_ms, session.duration_ms, session.segments, session.unconfirmed_segments, session.event_seq,
+      session.target_language, session.target_languages, session.id]);
   useEffect(() => {
     let connectionNotice = "";
     const transport = connectLive({
       url: () =>
-        `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws/sessions/${session.id}?after_seq=${sequence.current}`,
+        `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws/sessions/${session.id}?after_seq=${sequence.current}&subtitle_protocol=2`,
       onSocket: (socket) => {
         ws.current = socket;
       },
@@ -256,7 +256,7 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
               total.current = e.captured_ms ?? total.current;
               setElapsed(total.current);
               started.current = Date.now();
-              setTranslationTarget(e.target_language || "zh-CN");
+              setTranslationTarget(e.target_language ?? undefined);
               setAsrLanguageMode(e.asr_language_mode);
               setEffectiveASR({provider:e.asr_provider,model:e.asr_model,hints:e.asr_effective_language_hints});
               setAsrAcousticProfile(e.asr_acoustic_profile);
@@ -481,9 +481,10 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
       }
     }
   };
-  const segments = useMemo(() => orderedSegments(transcript), [transcript.sources, transcript.translations, transcript.targetLanguage]);
+  const segments = useMemo(() => orderedSegments(transcript), [transcript.sources, transcript.translations, transcript.targetLanguages]);
   return {
     segments,
+    targetLanguages: transcript.targetLanguages,
     connection,
     active,
     preparing,

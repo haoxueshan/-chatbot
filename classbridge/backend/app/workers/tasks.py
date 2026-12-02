@@ -11,6 +11,7 @@ from app.db import SessionLocal
 from app.models import ProcessingTask, Outbox, Session, SegmentRevision, Translation, AudioAsset, RecognitionStream, User, now
 from app.services.events import emit, save_translation, save_final, enqueue, latest_segments
 from app.services.translation_timing import TranslationTiming, wall_queue_ms
+from app.services.translation_languages import task_target, translation_task_key
 from app.services.retired_tasks import RETIRED_TASK_KIND, cancel_retired_task, cancel_retired_tasks
 
 logger=logging.getLogger('classbridge.tasks')
@@ -32,7 +33,7 @@ async def translate(db,task):
     from app.services.translation import (
         bounded_translation, spec_digest, translation_spec, validated_legacy_translation,
     )
-    from app.services.translation_languages import target_code, target_name, translation_terms
+    from app.services.translation_languages import target_name, translation_terms
 
     row = db.get(SegmentRevision, task.payload['segment_id'])
     if not row:
@@ -44,9 +45,14 @@ async def translate(db,task):
         SegmentRevision.source_revision.desc()).first()
     if latest.id != row.id or latest.status != 'final':
         return {'skipped': 'superseded_source'}
-    language = target_code(session.target_language)
-    if task.payload.get('target_language', language) != language or task.payload.get('source_revision', row.source_revision) != row.source_revision:
+    language = task_target(task, session, row.id)
+    if language is None or task.payload.get('source_revision', row.source_revision) != row.source_revision:
         raise ValueError('翻译任务语言或原文版本与会话不一致')
+    if task.idempotency_key != f'translate:{row.id}':
+        legacy = db.query(ProcessingTask).filter_by(idempotency_key=f'translate:{row.id}', kind='translate').first()
+        if (legacy and legacy.user_id == task.user_id and legacy.session_id == task.session_id
+                and task_target(legacy, session, row.id) == language):
+            return {'skipped': 'legacy_translation_task_owns_language'}
     if db.query(Translation).filter_by(segment_id=row.id, target_language=language).first():
         return {'skipped': 'translation_already_saved'}
     if session.mode == 'demo':
@@ -64,11 +70,17 @@ async def translate(db,task):
         SegmentRevision.text==row.text,SegmentRevision.status=='final',Translation.target_language==language
     ).order_by(SegmentRevision.source_revision.desc(),Translation.translation_revision.desc()).first()
     if prior:
-        previous=db.query(ProcessingTask).filter_by(idempotency_key=f'translate:{prior[1].id}',status='completed').first()
-        proof=(previous.result or {}) if previous else {}
-        if (proof.get('translation_complete') is True and proof.get('translation_spec_digest')==digest
-            and proof.get('translation_text_digest')==hashlib.sha256(prior[0].text.encode()).hexdigest()
-            and prior[0].text.strip()):reused=prior[0].text
+        previous=db.query(ProcessingTask).filter(ProcessingTask.idempotency_key.in_([
+            translation_task_key(prior[1].id, language), f'translate:{prior[1].id}'
+        ])).filter_by(status='completed',user_id=session.user_id,session_id=session.id).all()
+        for completed in previous:
+            if task_target(completed,session,prior[1].id)!=language:continue
+            proof=completed.result or {}
+            if (proof.get('translation_complete') is True and proof.get('translation_spec_digest')==digest
+                and proof.get('translation_text_digest')==hashlib.sha256(prior[0].text.encode()).hexdigest()
+                and prior[0].text.strip()):
+                reused=prior[0].text
+                break
     if reused is None:
         reused = validated_legacy_translation(task.payload.get('preview_candidate'), row, spec, now())
     if reused is None and ('preview_handoff' in task.payload or task.payload.get('preview_failed')):
@@ -109,10 +121,16 @@ async def translate(db,task):
     row = db.get(SegmentRevision, source_id)
     if not row:
         return {'skipped': 'source_deleted'}
+    current = db.get(Session, row.session_id)
+    current_task = db.get(ProcessingTask, task.id)
+    if (not current or not current_task or current_task.status != 'running'
+            or not _matches_translation_source(current_task, current, row)
+            or task_target(current_task, current, row.id) != language):
+        return {'skipped': 'source_or_task_changed'}
     source_to_translation, _ = wall_queue_ms(row.created_at, now())
     previous_latency = row.latency or {}
     source_delay = max(0, int(previous_latency.get('source_final_ms', 0)))
-    row.latency = {
+    latency = {
         **previous_latency,
         'translation_final_ms': source_delay + source_to_translation,
         'final_source_to_translation_ms': source_to_translation,
@@ -123,13 +141,16 @@ async def translate(db,task):
         'translation_queue_clock': 'wall_task_created_to_attempt_start',
         'translation_queue_clock_skew': clock_skew,
     }
-    saved = save_translation(db, source_id, translated, target_language=language)
+    if len(current.target_languages)==1:
+        row.latency=latency  # Legacy single-target consumer and historical latency reports.
+    saved = save_translation(db, source_id, translated, target_language=language, latency=latency)
     if saved is None:
         db.rollback()
         return {'skipped': 'source_superseded_or_translation_saved'}
     # execute_task commits the complete translation, event, and task result together.
     return {
-        'segment_id': source_id, 'reused': reused is not None, 'translation_queue_ms': queue_wait,
+        'segment_id': source_id, 'target_language': language, 'latency':latency,
+        'reused': reused is not None, 'translation_queue_ms': queue_wait,
         'translation_reused': int(reused is not None), 'translation_fallback_requests': int(reused is None),
         'translation_spec_digest': digest, 'translation_text_digest': hashlib.sha256(translated.encode()).hexdigest(),
         'translation_complete': True, 'final_source_to_translation_ms': source_to_translation, **model_timing,
@@ -210,6 +231,27 @@ async def reprocess(db,task):
     db.commit();return {'corrected_audio_ids':done,'source':'filetrans','original_revisions_preserved':True}
 
 
+def _matches_translation_source(task, session, source):
+    return (task.payload.get('segment_id') == source.id and source.session_id == session.id
+            and task.session_id == session.id and task.user_id == session.user_id
+            and task.payload.get('source_revision', source.source_revision) == source.source_revision)
+
+
+def _task_failed_event(db, task, code):
+    session=db.get(Session,task.session_id) if task.session_id else None
+    if not session or session.user_id!=task.user_id:return
+    fields={}
+    if task.kind=='translate':
+        source=db.get(SegmentRevision,task.payload.get('segment_id')) if task.payload.get('segment_id') else None
+        if not source or not _matches_translation_source(task,session,source):return
+        language=task_target(task,session,source.id)
+        if language is None:return
+        fields=dict(stream_id=source.stream_id,sentence_id=source.sentence_id,
+                    source_revision=source.source_revision,target_language=language)
+    emit(db,session,'processing.failed',code=code,message=task.error,status=task.status,
+         task_id=task.id,task_kind=task.kind,**fields)
+
+
 async def execute_task(task_id):
     with SessionLocal() as db:
         task=db.execute(select(ProcessingTask).where(ProcessingTask.id==task_id).with_for_update()).scalar_one_or_none()
@@ -224,11 +266,10 @@ async def execute_task(task_id):
             # Recover an older release that saved the result before completing the task.
             source = db.get(SegmentRevision, task.payload['segment_id']) if task.payload.get('segment_id') else None
             session = db.get(Session, task.session_id) if source else None
-            if (session and source.session_id == session.id and task.user_id == session.user_id
-                and task.payload.get('source_revision', source.source_revision) == source.source_revision
-                and task.payload.get('target_language', session.target_language) == session.target_language
+            language=task_target(task,session,source.id) if session and _matches_translation_source(task,session,source) else None
+            if (language
                 and db.query(Translation).filter_by(segment_id=source.id, source_revision=source.source_revision,
-                    target_language=session.target_language).first()):
+                    target_language=language).first()):
                 task.status = 'completed'
                 task.result = {**(task.result or {}), 'skipped': 'translation_already_saved'}
                 task.error = None
@@ -238,8 +279,10 @@ async def execute_task(task_id):
             from app.services.translation_dispatch import handoff_pending
             if handoff_pending(task.payload, now()):
                 return
-        if task.attempts>=task.max_attempts:
-            task.status='failed';task.error='已达到有限重试上限';db.commit();return
+        if task.attempts>=task.max_attempts or (task.kind=='translate' and task.attempts):
+            task.status='failed';task.error='已达到有限重试上限'
+            _task_failed_event(db,task,'task_attempt_limit')
+            db.commit();return
         claimed=db.execute(update(ProcessingTask).where(ProcessingTask.id==task_id,
             ProcessingTask.status.in_(['pending','retry'])).values(status='running',attempts=ProcessingTask.attempts+1,updated_at=now()))
         if claimed.rowcount!=1:db.rollback();return
@@ -254,7 +297,10 @@ async def execute_task(task_id):
                 row=db.get(Session,task.session_id)
                 if not row:return
                 format=task.payload.get('format','pdf')
-                content=export_text(db,row,format=='md');key=f'exports/{row.id}/{task.id}.{format}'
+                content = export_text(db, row, format == 'md', include_source=task.payload.get('include_source', True),
+                                      include_unconfirmed=task.payload.get('include_unconfirmed', False),
+                                      target_languages=task.payload.get('target_languages'))
+                key = f'exports/{row.id}/{task.id}.{format}'
                 title=row.title
                 db.commit()
                 value=await asyncio.to_thread(render_pdf,content,title) if format=='pdf' else content.encode('utf-8')
@@ -267,7 +313,7 @@ async def execute_task(task_id):
                 from app.services.knowledge import handle_task
                 result=await handle_task(task.kind,task.payload,db)
             task=db.get(ProcessingTask,task_id)
-            if task:
+            if task and task.status=='running':
                 task.status='completed';task.result=result or {};task.error=None;task.updated_at=now()
                 if 'preview_candidate' in task.payload:task.payload={k:v for k,v in task.payload.items() if k!='preview_candidate'}
                 db.commit()
@@ -287,11 +333,7 @@ async def execute_task(task_id):
             task.error=exc.message if isinstance(exc,ProviderError) else (str(exc)[:500] if isinstance(exc,ValueError) else '后台处理失败，请查看服务端错误类型')
             task.status='retry' if retryable and task.attempts<task.max_attempts else 'failed'
             task.updated_at=now()
-            row=db.get(Session,task.session_id) if task.session_id else None
-            if row and row.user_id==task.user_id:
-                source=db.get(SegmentRevision,task.payload.get('segment_id')) if task.kind=='translate' and task.payload.get('segment_id') else None
-                source_fields={'stream_id':source.stream_id,'sentence_id':source.sentence_id,'source_revision':source.source_revision} if source and source.session_id==row.id else {}
-                emit(db,row,'processing.failed',code=getattr(exc,'code','task_failed'),message=task.error,status=task.status,task_id=task.id,task_kind=task.kind,**source_fields)
+            _task_failed_event(db,task,getattr(exc,'code','task_failed'))
             db.commit();logger.warning('task_failed kind=%s code=%s attempt=%d',task.kind,getattr(exc,'code',type(exc).__name__),task.attempts)
 
 
@@ -311,12 +353,11 @@ def pending_task_ids(db):
     # Defer, never delete, optional work while a recording has substantial backlog.
     busy=select(ProcessingTask.session_id).join(Session,Session.id==ProcessingTask.session_id).where(
         Session.status.in_(['preparing','recording','processing']),
+        ProcessingTask.kind!='translate',
         ProcessingTask.status.in_(['pending','retry','running'])).group_by(ProcessingTask.session_id).having(
         func.count(ProcessingTask.id)>=settings.processing_backlog_degraded)
     query=query.filter(or_(ProcessingTask.kind.notin_(['summarize','index_segment']),
         ProcessingTask.session_id.is_(None),ProcessingTask.session_id.notin_(busy)))
-    query=query.order_by(case((ProcessingTask.kind=='translate',0),
-        (ProcessingTask.kind.in_(['export','reprocess','parse_document']),1),else_=2))
     # Filter retry backoff before limit so sleeping retries cannot hide ready work.
     due = or_(
         *[and_(ProcessingTask.attempts==n, ProcessingTask.updated_at<=current-timedelta(seconds=min(30,2**max(1,n))))
@@ -324,7 +365,13 @@ def pending_task_ids(db):
         and_(ProcessingTask.attempts>=5, ProcessingTask.updated_at<=current-timedelta(seconds=30)),
     )
     query=query.filter(or_(ProcessingTask.status=='pending',due))
-    rows=query.order_by(ProcessingTask.created_at).limit(50).all()
+    priority=case((ProcessingTask.kind=='translate',0),
+        (ProcessingTask.kind.in_(['export','reprocess','parse_document']),1),else_=2)
+    # Rotate ready work across sessions and let non-translation work enter each round.
+    rank=func.row_number().over(
+        partition_by=(func.coalesce(ProcessingTask.session_id,ProcessingTask.id), priority),
+        order_by=(ProcessingTask.created_at,ProcessingTask.id))
+    rows=query.order_by(rank,priority,ProcessingTask.created_at,ProcessingTask.id).limit(50).all()
     return [t.id for t in rows if t.status=='pending' or (current-(t.updated_at.replace(tzinfo=timezone.utc) if t.updated_at.tzinfo is None else t.updated_at)).total_seconds()>=min(30,2**max(1,t.attempts))]
 
 
@@ -337,7 +384,8 @@ def dispatch_outbox():
                 age,_=wall_queue_ms(box.dispatched_at,now())
                 if age<30000:continue # Durable outbox recovers lost broker delivery.
             task=db.get(ProcessingTask,task_id)
-            process_task.apply_async(args=[task_id],priority=0 if task.kind=='translate' else 6)
+            waiting_ms,_=wall_queue_ms(task.created_at,now())
+            process_task.apply_async(args=[task_id],priority=0 if task.kind=='translate' or waiting_ms>=30000 else 6)
             if box:box.dispatched_at=now()
             db.commit()
 
@@ -358,6 +406,7 @@ def recover_abandoned():
         for task in db.query(ProcessingTask).filter(ProcessingTask.status=='running',ProcessingTask.updated_at<now()-timedelta(minutes=15)):
             # Recovery is deliberately conservative for chargeable operations.
             task.status='failed';task.error='后台进程中断，结果不确定；已停止自动重试以避免重复调用'
+            _task_failed_event(db,task,'worker_interrupted')
         db.commit()
 
 
@@ -375,6 +424,8 @@ async def local_worker_loop():
                 with SessionLocal() as db:
                     ids=pending_task_ids(db)
                     kinds={tid:db.get(ProcessingTask,tid).kind for tid in ids}
+                if any(kind=='translate' for kind,_ in active.values()):
+                    ids=sorted(ids,key=lambda tid:kinds[tid]=='translate')
                 for tid in ids:
                     if tid in active:continue
                     if len(active)>=2:break

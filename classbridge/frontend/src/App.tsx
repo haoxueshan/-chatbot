@@ -1,3 +1,4 @@
+import { sessionTargetLanguages, type TargetLanguage } from "./lib/translationLanguages";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { LoaderCircle, WifiOff } from "lucide-react";
 import { Login } from "./components/Login";
@@ -91,7 +92,7 @@ function Workspace({ user, setUser }: { user: User | null; setUser: (user: User 
       const version = ++navigationVersion.current;
       setLoading(true);
       try {
-        const value = await request<Session>(`/sessions/${id}`);
+        const value = await request<Session>(`/sessions/${id}?subtitle_protocol=2`);
         if (version !== navigationVersion.current) return;
         if (activeRef.current && id !== current.current?.id) return;
         setSession(value);
@@ -109,7 +110,7 @@ function Workspace({ user, setUser }: { user: User | null; setUser: (user: User 
   const refresh = useCallback(() => {
     const id = current.current?.id;
     if (id)
-      void request<Session>(`/sessions/${id}`)
+      void request<Session>(`/sessions/${id}?subtitle_protocol=2`)
         .then((value) => {
           if (current.current?.id === id) setSession(value);
         })
@@ -198,7 +199,7 @@ function Workspace({ user, setUser }: { user: User | null; setUser: (user: User 
     window.addEventListener("hashchange", handle);
     return () => window.removeEventListener("hashchange", handle);
   }, [openSession]);
-  const savePreferences = async (value: Preferences) => {
+  const savePreferences = async (value: Partial<Preferences>) => {
     const { ui_language: _language, ...otherPreferences } = value;
     const next = await request<Preferences>("/settings", {
       method: "PATCH",
@@ -211,9 +212,10 @@ function Workspace({ user, setUser }: { user: User | null; setUser: (user: User 
     kind: string;
     mode: Mode;
     retain_audio: boolean;
-    target_language: import("./lib/translationLanguages").TargetLanguage;
+    target_language?: TargetLanguage;
+    target_languages?: TargetLanguage[];
   }) => {
-    const result = await post<Session>("/sessions", {
+    const result = await post<Session>(data.target_languages === undefined ? "/sessions" : "/sessions?subtitle_protocol=2", {
       ...data,
       folder_id: filterRef.current.folder && filterRef.current.folder !== "unfiled"
         ? filterRef.current.folder : null,
@@ -380,6 +382,16 @@ function Workspace({ user, setUser }: { user: User | null; setUser: (user: User 
               key={session.id}
               session={session}
               preferences={preferences}
+              saveRecognitionLanguage={(asr_language_mode) => savePreferences({ asr_language_mode })}
+              changeTargets={async target_languages => {
+                const updated = await request<Session>(`/sessions/${session.id}/target-languages?subtitle_protocol=2`, {
+                  method: "PATCH", body: JSON.stringify({ target_languages }),
+                });
+                setSession(current => current?.id === updated.id ? {
+                  ...current, target_language: updated.target_language, target_languages: updated.target_languages,
+                  target_languages_locked: updated.target_languages_locked,
+                } : current);
+              }}
               onActivity={setActive}
               refresh={refresh}
               back={() => navigate("home")}
@@ -423,6 +435,7 @@ function Workspace({ user, setUser }: { user: User | null; setUser: (user: User 
           submit={create}
           defaultRetain={preferences.retain_audio}
           defaultTarget={preferences.target_language || "zh-CN"}
+          defaultTargets={preferences.multilingual_subtitles_enabled ? sessionTargetLanguages(preferences) : undefined}
           retention={preferences.audio_retention_days}
         />
       )}

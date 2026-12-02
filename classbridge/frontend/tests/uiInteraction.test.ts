@@ -39,6 +39,7 @@ const { Settings } = await import("../src/components/Settings.tsx");
 const { ASRModels, ASRSelector } = await import("../src/components/ASRModels.tsx");
 const { Library } = await import("../src/components/Library.tsx");
 const { SessionView } = await import("../src/components/SessionView.tsx");
+const { Chat } = await import("../src/components/Chat.tsx");
 const { default: App } = await import("../src/App.tsx");
 const { FolderNavigation, FolderManager } = await import("../src/components/SessionFolders.tsx");
 const h = React.createElement;
@@ -55,6 +56,8 @@ test("finalization health remains visible, retains the last model and rejects ol
     const request=socket.sent.find(e=>e.type==="start").request_id;
     await act(async()=>socket.event({type:"session.state",session_id:other.id,stream_id:"capture-one",request_id:request,
       event_seq:1,state:"recording",ready:true,asr_provider:"aliyun",asr_model:"qwen-audio-3.1-asr-flash-streaming",asr_effective_language_hints:["ko","en"]}));
+    assert.equal(view.container.querySelector(".session-recognition-language"),null);
+    assert.match(view.container.querySelector(".session-reading-meta")!.textContent!,/本次识别 · ko \/ en/);
     await click("停止录音");
     const diagnostics={received_audio_ms:1000,sent_audio_ms:900,queued_audio_ms:20,outstanding_audio_ms:100,
       server_queue_max_ms:8000,last_audio_age_ms:20,last_transcript_age_ms:20,input_dbfs:-25,transcript_events:1,
@@ -62,17 +65,56 @@ test("finalization health remains visible, retains the last model and rejects ol
     await act(async()=>socket.event({type:"capture.health",session_id:other.id,stream_id:"capture-one",request_id:request,event_seq:0,diagnostics}));
     assert.equal(button("正在保存录音文件").disabled,true);
     assert.ok(view.container.textContent?.includes("旧录音仍在收尾"));
+    const diagnosticsPanel = view.container.querySelector<HTMLDetailsElement>(".capture-disclosure")!;
+    assert.equal(diagnosticsPanel.open, false);
     await act(async()=>socket.event({type:"session.state",session_id:other.id,stream_id:"capture-one",request_id:request,event_seq:2,
-      state:"stopped",captured_ms:1000,diagnostics:{...diagnostics,finalization_phase:"DONE",archive_state:"SAVED",capture_state:"STOPPED"}}));
+      state:"stopped",captured_ms:1000,diagnostics:{...diagnostics,finalization_phase:"DONE",archive_state:"SAVED",capture_state:"STOPPED",
+        asr_finalization_code:"asr_final_missing",asr_unconfirmed_sentences:5,empty_final_events:9,asr_empty_final_unconfirmed_sentences:3}}));
     assert.equal(button("继续录音").disabled,false);
     assert.ok(view.container.textContent?.includes("录音文件已确认保存"));
     assert.ok(view.container.textContent?.includes("qwen-audio-3.1-asr-flash-streaming"));
+    assert.equal(diagnosticsPanel.open, false);
+    assert.match(diagnosticsPanel.querySelector("summary [role=alert]")!.textContent!, /有原文待确认/);
+    assert.match(diagnosticsPanel.querySelector(".capture-disclosure-body > [role=status]")!.textContent!,/5 个原文片段.*3 个片段收到空白定稿/);
     await click("继续录音");
     await act(async()=>socket.event({type:"capture.health",session_id:other.id,stream_id:"capture-one",request_id:request,event_seq:0,
       diagnostics:{...diagnostics,first_failure_code:"old-failure"}}));
     assert.ok(!view.container.textContent?.includes("old-failure"));
     await view.render(null);
   } finally {AudioCapture.prototype.start=originalStart;AudioCapture.prototype.stop=originalStop;}
+});
+
+test("session recognition language saves only that preference before allowing the next recording", async () => {
+  const fallback = globalThis.fetch;
+  const payloads: unknown[] = [];
+  let finishSave!: (response: Response) => void;
+  const pending = new Promise<Response>(resolve => { finishSave = resolve; });
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith("/settings") && init?.method === "PATCH") {
+      payloads.push(JSON.parse(String(init.body)));
+      return pending;
+    }
+    if (String(url).endsWith("/settings")) return json({ ...preferences, asr_language_mode: "ko_en" });
+    if (String(url).includes("/sessions/other")) return json({ ...other, target_language: "ko" });
+    return fallback(url, init);
+  };
+  dom.history.replaceState(null, "", "/#session/other");
+  const view = await mount(h(App));
+  const socket = Socket.instances.at(-1)!;
+  await act(async () => socket.open());
+  const recognition = () => view.container.querySelector<HTMLSelectElement>(".session-recognition-language select")!;
+  assert.equal(recognition().value, "ko_en");
+  assert.match(view.container.querySelector(".session-reading-meta")!.textContent!, /翻译目标 · 韩语/);
+  await act(async () => {
+    recognition().value = "zh";
+    recognition().dispatchEvent(new dom.Event("change", { bubbles: true }));
+  });
+  assert.deepEqual(payloads, [{ asr_language_mode: "zh" }]);
+  assert.equal(button("继续录音").disabled, true);
+  await act(async () => finishSave(json({ ...preferences, asr_language_mode: "zh" })));
+  assert.equal(recognition().value, "zh");
+  assert.equal(button("继续录音").disabled, false);
+  assert.equal(Socket.instances.length, 1);
 });
 
 test("diagnostics clipboard failure exposes only the explicit manual-copy whitelist",async()=>{
@@ -152,6 +194,7 @@ const lesson = {
   id: "lesson",
   title: "韩英课堂",
   mode: "demo",
+  target_language: "zh-CN",
   kind: "classroom",
   status: "idle",
   retain_audio: false,
@@ -201,6 +244,135 @@ function json(data: unknown) {
     headers: { "Content-Type": "application/json" },
   });
 }
+
+test("Q&A posts immediately, guards duplicate submits and retries the same bubble", async () => {
+  const calls: any[] = [];
+  const queue: Array<(response: Response) => void> = [];
+  globalThis.fetch = async (_url, init) => {
+    if (init?.method !== "POST") return json([]);
+    calls.push(JSON.parse(String(init.body)));
+    return new Promise<Response>(resolve => queue.push(resolve));
+  };
+  const view = await mount(h(Chat, {sessionId:"lesson",mode:"demo",onCitation(){}}));
+  const input = view.container.querySelector("textarea")!;
+  const form = view.container.querySelector("form")!;
+  const type = (value: string) => {
+    Object.getOwnPropertyDescriptor(dom.HTMLTextAreaElement.prototype, "value")!.set!.call(input, value);
+    input.dispatchEvent(new dom.Event("input", { bubbles:true }));
+  };
+  const enter = (isComposing = false) => input.dispatchEvent(new dom.KeyboardEvent("keydown", { key:"Enter", bubbles:true, cancelable:true, isComposing }));
+  const submit = () => form.dispatchEvent(new dom.Event("submit", { bubbles:true, cancelable:true }));
+  await act(async () => { type("  "); submit(); });
+  assert.equal(calls.length, 0);
+  await act(async () => { type("  关键结论是什么？ "); enter(true); });
+  assert.equal(calls.length, 0);
+  await act(async () => { enter(); submit(); });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].question, "关键结论是什么？");
+  assert.equal(view.container.querySelector(".user-bubble")!.textContent, "关键结论是什么？");
+  assert.match(view.container.querySelector(".chat-working")!.textContent!, /等待回答/);
+  await act(async () => type("接下来要问什么？"));
+  await act(async () => queue.shift()!(new Response("offline", {status:503})));
+  assert.equal(input.value, "接下来要问什么？");
+  assert.match(view.container.querySelector(".chat-failure")!.textContent!, /回答失败/);
+  const existing = view.container.querySelector(".chat-turn");
+  await click("重试", view.container);
+  assert.equal(view.container.querySelector(".chat-turn"), existing);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1], calls[0]);
+  await act(async () => queue.shift()!(json({id:"saved",answer:"**结论**",mode:"demo",citations:[]})));
+  await act(async () => { await import("react-markdown"); });
+  assert.equal(view.container.querySelector(".answer-text strong")!.textContent, "结论");
+  assert.equal(view.container.querySelectorAll(".user-bubble").length, 1);
+  assert.equal(input.value, "接下来要问什么？");
+  const actions = view.container.querySelector<HTMLDetailsElement>(".chat-actions")!;
+  await act(async () => { actions.open = true; });
+  await click("用当前检索范围重新回答", view.container);
+  assert.equal(calls.length, 3);
+  assert.equal(view.container.querySelectorAll(".user-bubble").length, 2);
+  assert.equal(input.value, "接下来要问什么？");
+  await act(async () => queue.shift()!(json({id:"new",answer:"另一条历史记录",mode:"demo",citations:[]})));
+  assert.equal(view.container.querySelectorAll(".answer-text").length, 2);
+});
+
+for (const order of ["history-first", "post-first"] as const) test("Q&A keeps live posts and independent reference disclosures with " + order, async () => {
+  let history!: (response: Response) => void;
+  let post!: (response: Response) => void;
+  globalThis.fetch = async (_url, init) => new Promise<Response>(resolve => {
+    if (init?.method === "POST") post = resolve;
+    else history = resolve;
+  });
+  const source = {id:"citation",kind:"sentence",session_id:"lesson",sentence_id:"one",source_revision:7,quote:"可靠的原文"};
+  const locations: unknown[] = [];
+  const view = await mount(h(Chat, { sessionId:"lesson",mode:"demo",onCitation(citation: unknown){locations.push(citation);} }));
+  await click("刚才的核心观点是什么？", view.container);
+  const pending = view.container.querySelector(".chat-turn");
+  const reply = { id:"current", question:"刚才的核心观点是什么？", answer:"**可信的文字**\n\n<img onerror='bad'>\n\n![remote](https://example.invalid/pixel)\n\n[unsafe](javascript:bad)", mode:"demo", citations:[source] };
+  const older = { ...reply, id:"older", question:"历史问题" };
+  if (order === "history-first") {
+    await act(async () => history(json([older, reply])));
+    assert.equal(view.container.querySelectorAll(".chat-turn").length, 1);
+    await act(async () => post(json(reply)));
+  } else {
+    await act(async () => post(json(reply)));
+    await act(async () => history(json([older])));
+  }
+  await act(async () => { await import("react-markdown"); });
+  assert.equal(view.container.querySelectorAll(".chat-turn").length, 2);
+  assert.equal(view.container.querySelector(".chat-turn:last-child"), pending);
+  assert.equal(view.container.querySelectorAll(".answer-text img").length, 0);
+  assert.ok(!view.container.querySelector(".answer-text a")?.getAttribute("href")?.startsWith("javascript:"));
+  const refs = Array.from(view.container.querySelectorAll<HTMLDetailsElement>(".chat-references"));
+  assert.deepEqual(refs.map(details => details.open), [false, false]);
+  await act(async () => { refs[0].open = true; refs[0].querySelector("button")!.click(); });
+  assert.deepEqual(locations, [source]);
+  const options = view.container.querySelector<HTMLSelectElement>(".chat-scope select")!;
+  await act(async () => { options.value = "history"; options.dispatchEvent(new dom.Event("change", { bubbles:true })); });
+  assert.deepEqual(refs.map(details => details.open), [true, false]);
+  assert.match(refs[0].querySelector("summary")!.textContent!, /参考来源（1）/);
+  assert.ok(!refs[0].textContent!.includes("v7"));
+});
+
+test("document scope distinguishes loading, failure, empty and unready documents", async () => {
+  const loads: Array<(response: Response) => void> = [];
+  const posts: unknown[] = [];
+  globalThis.fetch = async (url, init) => {
+    if (init?.method === "POST") { posts.push(init.body); return json({}); }
+    if (String(url).endsWith("/documents")) return new Promise<Response>(resolve => loads.push(resolve));
+    return json([]);
+  };
+  const view = await mount(h(Chat, { sessionId:"lesson",mode:"demo",onCitation(){} }));
+  const scope = view.container.querySelector<HTMLSelectElement>(".chat-scope select")!;
+  assert.equal(scope.options.length, 4);
+  assert.equal(loads.length, 0);
+  await act(async () => { scope.value = "documents"; scope.dispatchEvent(new dom.Event("change", {bubbles:true})); });
+  assert.match(view.container.querySelector(".doc-picks")!.textContent!, /加载资料/);
+  await act(async () => loads.shift()!(new Response("offline", {status:503})));
+  assert.match(view.container.querySelector(".doc-picks [role=alert]")!.textContent!, /资料加载失败/);
+  await click("重试", view.container);
+  await act(async () => loads.shift()!(json([{id:"queued",name:"处理中.pdf",status:"parsing"}, {id:"ready",name:"项目.pdf",status:"ready_keyword"}])));
+  const choices = Array.from(view.container.querySelectorAll<HTMLInputElement>(".doc-picks input"));
+  assert.deepEqual(choices.map(input => input.disabled), [true, false]);
+  const input = view.container.querySelector("textarea")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(dom.HTMLTextAreaElement.prototype, "value")!.set!.call(input, "问题");
+    input.dispatchEvent(new dom.Event("input", {bubbles:true}));
+    input.dispatchEvent(new dom.KeyboardEvent("keydown", {key:"Enter",bubbles:true,cancelable:true}));
+  });
+  assert.equal(posts.length, 0);
+  assert.match(view.container.querySelector(".chat-compose [role=alert]")!.textContent!, /已处理的参考资料/);
+  await act(async () => choices[1].click());
+  assert.match(view.container.querySelector(".chat-documents summary")!.textContent!, /已选资料（1）/);
+  await view.render(null);
+  const empty = await mount(h(Chat, { sessionId:"lesson",mode:"demo",onCitation(){} }));
+  await act(async () => {
+    const select = empty.container.querySelector<HTMLSelectElement>("select")!;
+    select.value = "documents";
+    select.dispatchEvent(new dom.Event("change", {bubbles:true}));
+  });
+  await act(async () => loads.shift()!(json([])));
+  assert.match(empty.container.querySelector(".doc-picks")!.textContent!, /暂无资料/);
+});
 function setupApi() {
   globalThis.fetch = async (url) =>
     json(
@@ -473,6 +645,10 @@ test("subtitle labels and RTL direction follow the session snapshot despite pref
   assert.match(view.container.textContent!,/阿拉伯语翻译已完成/);
   await view.render(h(SessionView,{...props,preferences:{...preferences,target_language:"en"}}));
   assert.match(view.container.textContent!,/阿拉伯语翻译已完成/);
+  const details = view.container.querySelector<HTMLDetailsElement>('[data-subtitle-panel="translation:ar"] .segment-details')!;
+  assert.equal(details.open, false);
+  assert.match(details.textContent!, /原文已定稿.*阿拉伯语翻译已完成/);
+  assert.equal(view.container.querySelector(".segment-status"), null);
   assert.equal(Socket.instances.length,1);
 });
 
@@ -711,10 +887,56 @@ test("sidebar folders collapse without changing selection and respect recording 
   assert.equal(view.container.querySelector<HTMLElement>('.folder-sidebar-list')!.hidden,true);
   assert.deepEqual(calls,[]);
   assert.equal(view.container.querySelector('.folder-context')!.textContent,"韩英课程");
+  await view.render(null);
+  await view.render(h(FolderNavigation, props));
+  assert.equal(button("展开文件夹").getAttribute("aria-expanded"),"false");
   await click("展开文件夹");await click("未分类");
   assert.deepEqual(calls,["unfiled"]);
   await view.render(h(FolderNavigation,{...props,disabled:true}));
   assert.equal(button("韩英课程").disabled,true);assert.equal(button("管理文件夹").disabled,true);
+});
+
+test("recent sessions and folders keep independent preferences across sidebar remounts", async () => {
+  const selects: string[] = [];
+  const props = { page: "home", sessions: [lesson], disabled: false, navigate(){}, create(){},
+    select: (session: typeof lesson) => selects.push(session.id),
+    folderNavigation: {folders: [], selected: "", select(){}, manage: () => selects.push("manage")} };
+  const view = await mount(h(Sidebar, props));
+  const recent = () => view.container.querySelector<HTMLButtonElement>(".sidebar-recent-toggle")!;
+  await act(async () => recent().click());
+  assert.equal(recent().getAttribute("aria-expanded"), "false");
+  assert.equal(button("收起文件夹").getAttribute("aria-expanded"), "true");
+  await view.render(null);
+  await view.render(h(Sidebar, props));
+  assert.equal(view.container.querySelector<HTMLElement>(".recent-nav")!.hidden, true);
+  await click("管理文件夹");
+  await act(async () => recent().click());
+  await act(async () => view.container.querySelector<HTMLButtonElement>(".recent-item")!.click());
+  assert.deepEqual(selects, ["manage", lesson.id]);
+});
+
+test("a stage update does not collapse the stage or subsection being read", async () => {
+  const source = { sentence_id: "s", source_revision: 1, session_id: lesson.id };
+  const stage = (id: string) => ({ id, topic: id, summary: id, knowledge_points: [{ text: "detail", sources: [source] }],
+    terms: ["term"], decisions: [], action_items: [], source_sentence_ids: ["s"], sources: [source] });
+  const props = { preferences, onActivity(){}, refresh(){}, back(){}, notify(){}, openSession(){}, deleted(){}, async saveRecognitionLanguage(){} };
+  const session = { ...lesson, stages: [stage("first"), stage("second")] };
+  const view = await mount(h(SessionView, { ...props, session }));
+  const cards = () => Array.from(view.container.querySelectorAll<HTMLDetailsElement>("details.stage-card"));
+  const setOpen = async (details: HTMLDetailsElement, open: boolean) => act(async () => {
+    details.open = open;
+    details.dispatchEvent(new dom.Event("toggle"));
+  });
+  assert.deepEqual(cards().map(card => card.open), [false, true]);
+  await setOpen(cards()[0], true);
+  const knowledge = cards()[0].querySelector<HTMLDetailsElement>(".stage-items")!;
+  await setOpen(knowledge, true);
+  assert.equal(cards()[0].querySelectorAll(".source-chips button").length, 1);
+  assert.match(cards()[0].querySelector(".stage-sources > summary")!.textContent!, /引用来源（1）/);
+  await setOpen(cards()[1], false);
+  await view.render(h(SessionView, { ...props, session: { ...session, stages: [...session.stages, stage("third")] } }));
+  assert.deepEqual(cards().map(card => card.open), [true, false, true]);
+  assert.equal(cards()[0].querySelector<HTMLDetailsElement>(".stage-items")!.open, true);
 });
 
 test("session actions retain move semantics and Escape returns focus without opening session", async () => {
@@ -751,6 +973,21 @@ test("locale-only preferences refresh preserves unsaved settings", async () => {
   assert.equal(saved.asr_language_mode, "ko_en");
   assert.equal(saved.asr_acoustic_profile, "far");
   assert.equal(saved.target_language, preferences.target_language);
+});
+
+test("Chinese recognition can be saved independently of a Korean translation target", async () => {
+  let saved: any;
+  const view = await mount(h(Settings, { preferences: { ...preferences, target_language: "ko" },
+    save: async value => { saved = value; } }));
+  const recognition = view.container.querySelector<HTMLSelectElement>('select[aria-label="语音识别语言提示"]');
+  assert.ok(recognition);
+  await act(async () => {
+    recognition.value = "zh";
+    recognition.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await click("保存偏好");
+  assert.equal(saved.asr_language_mode, "zh");
+  assert.equal(saved.target_language, "ko");
 });
 
 test("new-session dialog blocks dismissal while submitting and preserves create payload", async () => {
@@ -1068,7 +1305,7 @@ test("subtitle follow skips unchanged height, follows growth and respects histor
     console.log({unchangedHeightScrolls:scrolls});assert.equal(scrolls,0);
     height=1100;
     for(const callback of resize){callback();callback();}
-    assert.equal(frames.size,1);await paint();assert.equal(scrolls,1);
+    assert.equal(frames.size,2);await paint();assert.equal(scrolls,1);
     await act(async()=>socket.event({...source,type:'translation.final',event_id:'done',event_seq:30,translation_revision:1,translation:'完整译文'}));await paint();
     assert.equal(scrolls,1);assert.equal(top,900);
     await act(async()=>{top=0;list.dispatchEvent(new Event('scroll'));});
@@ -1095,16 +1332,58 @@ test("partial source has no translation placeholder and formal errors do not sto
   assert.match(view.container.querySelector(".source-text")?.textContent ?? "", /오늘 RAG/);
   assert.equal(view.container.querySelector(".translation-text"), null);
   await click("隐藏原文");
+  assert.equal(view.container.querySelector("[data-subtitle-panel=source]"), null);
   assert.equal(view.container.querySelector(".subtitle-segment"), null);
-  assert.match(view.container.querySelector(".subtitle-list")?.textContent ?? "", /识别中/);
+  assert.match(view.container.querySelector(".language-subtitle-list")?.textContent ?? "", /等待正式原文/);
   await act(async () => socket.event({ ...base, type: "transcript.final", event_id: "f", event_seq: 2, text: "오늘 RAG." }));
-  assert.match(view.container.querySelector(".translation-text")?.textContent ?? "", /等待翻译/);
+  assert.match(view.container.querySelector(".translation-status")?.textContent ?? "", /等待翻译/);
   await act(async () => socket.event({ ...base, type: "translation.started", event_id: "mt-start", event_seq: 3 }));
-  assert.match(view.container.querySelector(".translation-text")?.textContent ?? "", /正在翻译/);
+  assert.match(view.container.querySelector(".translation-status")?.textContent ?? "", /正在翻译/);
   await act(async () => socket.event({ ...base, type: "processing.failed", event_id: "mt-failed",
     event_seq: 4, task_kind: "translate", message: "mock failure" }));
-  assert.match(view.container.querySelector(".translation-text")?.textContent ?? "", /翻译失败/);
+  assert.match(view.container.querySelector(".translation-status")?.textContent ?? "", /翻译失败/);
   assert.equal(socket.sent.filter(x => x.type === "stop").length, 0);
+});
+
+test("subtitle controls retain live translations and capture identity through CSS fullscreen", async () => {
+  const session = { ...lesson, id: "p7-capture", target_language: null, target_languages: ["zh-CN", "en"] };
+  const view = await mount(h(SessionView, { session, preferences,
+    onActivity() {}, refresh() {}, back() {}, notify() {}, openSession() {}, deleted() {} }));
+  const socket = Socket.instances.at(-1)!;
+  await act(async () => socket.open());
+  await click("开始模拟");
+  const start = socket.sent.find(item => item.type === "start");
+  const base = { session_id: session.id, stream_id: "p7", sentence_id: "p7-final",
+    source_revision: 1, translation_revision: 1, start_ms: 0, end_ms: 1500, mode: "demo" };
+  await act(async () => socket.event({ ...base, type: "session.state", event_id: "p7-ready",
+    state: "recording", ready: true, request_id: start.request_id, event_seq: 1, target_languages: ["zh-CN", "en"] }));
+  const workspace = view.container.querySelector<HTMLElement>(".subtitle-workspace")!;
+  const pane = (id: string) => workspace.querySelector(`[data-subtitle-panel="${id}"]`);
+  const native = workspace.requestFullscreen;
+  workspace.requestFullscreen = async () => { throw Error("denied by test browser"); };
+  await click("隐藏原文", workspace);
+  await click("全屏", workspace);
+  assert.equal(workspace.dataset.fullscreen, "css");
+  assert.equal(pane("source"), null);
+  await act(async () => {
+    socket.event({ ...base, type: "transcript.final", text: "원문", event_seq: 2, event_id: "p7-original" });
+    socket.event({ ...base, type: "translation.final", translation: "Final English", target_language: "en", event_seq: 3, event_id: "p7-en" });
+    socket.event({ ...base, type: "processing.failed", message: "timeout", task_kind: "translate", target_language: "zh-CN", event_seq: 4, event_id: "p7-zh" });
+  });
+  assert.match(pane("translation:en")!.textContent!, /Final English/);
+  assert.match(pane("translation:zh-CN")!.textContent!, /翻译失败/);
+  await click("显示原文", workspace);
+  assert.match(pane("source")!.textContent!, /원문/);
+  await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+  assert.equal(workspace.dataset.fullscreen, undefined);
+  assert.equal(pane("source"), null);
+  assert.match(pane("translation:en")!.textContent!, /Final English/);
+  assert.equal(Socket.instances.length, 1);
+  assert.equal(socket.sent.filter(item => item.type === "start").length, 1);
+  assert.equal(socket.sent.filter(item => item.type === "stop").length, 0);
+  workspace.requestFullscreen = native;
+  await view.render(null);
+  dom.localStorage.removeItem("classbridge.subtitles.v1:p7-capture");
 });
 
 test("App ignores stale session reads and restores hash when back navigation is blocked by capture", async () => {

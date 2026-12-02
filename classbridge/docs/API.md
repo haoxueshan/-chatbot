@@ -27,10 +27,15 @@
 | POST `/api/documents` | multipart：file、可选session_id、mode；PDF/PPTX/DOCX，40MB |
 | GET `/api/documents/{id}` / `/{id}/file` | 提取文本及位置 / 私有原始文件 |
 | DELETE `/api/documents/{id}` | 文件、块、向量及关联派生引用删除 |
-| POST `/api/chat` | `{question,scope,session_id,document_ids,mode}` |
+| POST `/api/chat` | `{question,scope,session_id,document_ids,mode,answer_language?,include_diagnostics?}` |
 | GET `/api/chat?session_id=&mode=` | 私有问答历史及已验证引用 |
 
 问答scope为recent（最近10分钟）、session、documents、history。session/recent必须提供会话；documents必须明确选择资料。服务端验证所有权及模式，不能靠传ID越权。真实模式缺失密钥返回明确503，不生成模拟回答。
+
+- `answer_language` 可选 `auto`、`zh-CN`、`ko`、`en`。默认 `auto` 优先采用问题里的明确语言要求，否则按问题文本判断。此设置独立于识别、字幕和界面语言。引用始终保留原句及版本。
+- `include_diagnostics=true` 为高级调用附加 `diagnostics`。包含意图、实际范围、回答语言、候选和引用数量、覆盖时间、耗时、模型调用次数、提示词 UTF-8 字节数以及供应商返回的生成 Token。供应商未提供的计数为 `null`。普通请求的响应结构保持原有格式，历史接口无需变更。
+- `session` 和 `recent` 范围的概括根据正式原文时间顺序处理。阶段总结仅在引用版本和覆盖范围匹配时复用作草稿线索。区块容量不足时返回 `rag_summary_too_large`，避免将截断结果标成完整总结。
+- 追问最多读取同一用户、会话、模式和检索范围内最近四轮，历史字段采用 4,096 UTF-8 字节预算。历史回答仅通过仍然有效的资料版本检查后用于理解指代。重新检索到的原文才可成为引用。
 
 ## 本站WebSocket
 
@@ -125,3 +130,13 @@ GET/PATCH /api/settings支持asr_language_mode：auto（默认，省略云端lan
 前端使用独立 `sources/translations`，`orderedSegments()` 是以原文为主的派生视图。无原文的乱序译文最多暂存 200 条，不生成空字幕。正式中文精确匹配来源版本；完整、兼容的前缀预览可跨 partial 修订继续显示，但始终为临时中文。快照携带内部 `snapshot_seq`（响应水位），禁止清空前的快照复活旧字幕。停止、断线后的本地 partial 仅标记待确认，持久恢复以服务端事件和快照为准。
 
 完整实现与回归证据见 [双流水线验收报告](ASR_DUAL_PIPELINE.md)。
+
+## 多语言字幕协议
+
+- `POST /api/sessions?subtitle_protocol=2` 接受 `target_languages`，例如 `["zh-CN","en"]`。缺省继承用户目标列表，空数组关闭翻译，`null` 无效，重复代码按首次出现去重。旧的 `target_language` 仍可发送，两个字段同时发送时必须表示同一个单语言配置。
+- `PATCH /api/sessions/{id}/target-languages?subtitle_protocol=2` 可在首次采集前更新目标集合。采集启动后变更目标返回 `409`，并提供 `translation_targets_locked` 或当前采集状态的错误代码。
+- `GET /api/settings` 、`PATCH /api/settings` 提供 `target_languages`。修改偏好只影响后续创建且未提供语言字段的会话。读取设置提供 `multilingual_subtitles_enabled` 能力标识。
+- `GET /api/sessions/{id}?subtitle_protocol=2` 和 `/ws/sessions/{id}?subtitle_protocol=2&after_seq=N` 支持零目标和多目标会话。会话采用 `target_languages` 与 `target_languages_locked`。旧标量只有配置为单目标时有效。旧客户端打开零目标或多目标会话会收到 `subtitle_protocol_required`。
+- 会话快照的每个正式原文包含 `translations` 对象，键为语言代码。条目含 `target_language`、`source_revision`、`translation_revision`、`text`、`status`、`error`、`latency`。状态为 `pending`、`translating`、`final` 或 `failed`。
+- `translation.started`、`translation.final` 和翻译类 `processing.failed` 均可通过原文标识、源版本和 `target_language` 投影。开始及失败事件包含 `task_id`。历史事件仅在语言可验证时补齐标签。原文事件和重放游标继续共用现有 WebSocket。
+- `POST /api/sessions/{id}/exports` 支持 `include_source`、`include_unconfirmed`、`target_languages` 和 `format`。默认导出正式原文以及全部配置语言中的正式译文。空语言数组可用于仅原文，`include_source=false` 与指定语言列表可导出仅译文。`GET /api/sessions/{id}/export` 可通过重复 `target_languages` 参数选择语言，或用 `include_translations=false` 只导出原文。未完成状态和音频缺口具有独立标记。

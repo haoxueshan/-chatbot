@@ -86,6 +86,7 @@ export function ASRModels() {
           <label>{t("asrModels.modelId")}<Input aria-label={t("asrModels.modelId")} required maxLength={120} value={draft.model_id} onChange={e=>setDraft({...draft,model_id:e.target.value})}/></label>
           <label>{t("asrModels.hints")}<select aria-label={t("asrModels.hints")} value={draft.language_hints===null?"inherit":draft.language_hints.join(",")} onChange={e=>setDraft({...draft,language_hints:e.target.value==="inherit"?null:e.target.value.split(",").filter(Boolean)})}>
             <option value="inherit">{t("asrModels.inherit")}</option><option value="">{t("asrModels.auto")}</option><option value="ko,en">{t("asrModels.koEn")}</option><option value="ko">{t("asrModels.ko")}</option><option value="en">{t("asrModels.en")}</option>
+            {definition?.capabilities?.language_hints.includes("zh") && <option value="zh">{t("settings.asrZh")}</option>}
           </select></label>
           <p>{t("asrModels.credentials")}: <code>{draft.credential_ref}</code> ({t("asrModels.noKeys")})</p>
           <label>{t("asrModels.options")}<Textarea aria-label={t("asrModels.options")} rows={5} value={options} onChange={e=>setOptions(e.target.value)}/></label>

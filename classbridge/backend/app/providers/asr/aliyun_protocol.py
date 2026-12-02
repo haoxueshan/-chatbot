@@ -79,7 +79,14 @@ def parse_server_event(data, task_id):
     payload = data.get('payload')
     if not isinstance(payload, dict) or not isinstance(payload.get('output'), dict):
         raise invalid()
-    return event, normalize_sentence(payload['output'].get('sentence'))
+    sentence = payload['output'].get('sentence')
+    try:
+        return event, normalize_sentence(sentence)
+    except ProviderError as exc:
+        # Report only the shape of the rejected event, never its payload.
+        if isinstance(sentence, dict) and sentence.get('sentence_end') is True:
+            exc.diagnostics['asr_rejected_final'] = True
+        raise
 
 
 def build_finish_task(task_id):

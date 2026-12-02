@@ -160,7 +160,7 @@ async def test_index_idempotence_and_citations_bind_revision(db):
     assert len(list(db.scalars(select(Chunk)))) == 1
     result = await answer_question(db, "alice", "loss function", "session", "lesson", [], "demo")
     assert result["mode"] == "demo"
-    assert "模拟演示" in result["answer"]
+    assert "Demo" in result["answer"] and "no paid API calls" in result["answer"]
     assert result["citations"][0]["source_revision"] == 1
     citation = result["citations"][0]
     assert validate_candidate(db, "alice", citation)
@@ -212,7 +212,7 @@ async def test_uncited_model_claim_becomes_insufficient_evidence(db, monkeypatch
     monkeypatch.setattr(AliyunProvider, "rerank", rerank)
     monkeypatch.setattr(AliyunProvider, "generate", generate)
     result = await answer_question(db, "alice", "loss", "session", "lesson", [], "real")
-    assert "证据不足" in result["answer"]
+    assert "not enough evidence" in result["answer"]
     assert "unsupported" not in result["answer"]
     assert result["citations"] == []
 

@@ -6,7 +6,7 @@ export function useTranscriptViewport(items: {key:string}[], list:RefObject<HTML
   const enabled=items.length>=200;
   const geometry=useRef(new TranscriptHeights());
   const nodes=useRef(new Map<string,HTMLElement>()), observer=useRef<ResizeObserver>();
-  const frame=useRef<number>(), target=useRef<number>();
+  const frame=useRef<number>(), target=useRef<{index:number; inside?:number}>();
   const expectedScroll=useRef<number>();
   const layout=useRef({token:layoutToken,width:0});
   const [viewport,setViewport]=useState({top:0,height:700,version:0});
@@ -49,8 +49,10 @@ export function useTranscriptViewport(items: {key:string}[], list:RefObject<HTML
     }
     for(const [key,node] of nodes.current)changed=g.measure(key,node.getBoundingClientRect().height)||changed;
     let desired=following.current ? Math.max(0,el.scrollHeight-el.clientHeight) : oldTop+g.offset(anchor)-previous;
-    if(target.current!==undefined && nodes.current.has(g.keys[target.current])){
-      desired=Math.max(0,g.offset(target.current)+(g.height(target.current)-el.clientHeight)/2);target.current=undefined;
+    if(target.current!==undefined && nodes.current.has(g.keys[target.current.index])){
+      const {index,inside}=target.current;
+      desired=Math.max(0,g.offset(index)+(inside ?? (g.height(index)-el.clientHeight)/2));
+      target.current=undefined;
     }
     if(Math.abs(desired-el.scrollTop)>1){el.scrollTo({top:desired,behavior:"auto"});expectedScroll.current=el.scrollTop;}
     const top=el.scrollTop,height=el.clientHeight;
@@ -77,10 +79,10 @@ export function useTranscriptViewport(items: {key:string}[], list:RefObject<HTML
     }
   },[enabled,items.length,following,list]);
   useLayoutEffect(()=>{schedule();},[items,layoutToken,schedule,viewport.version]);
-  const scrollToIndex=useCallback((index:number)=>{
+  const scrollToIndex=useCallback((index:number,inside?:number)=>{
     if(!enabledRef.current)return;
-    target.current=following.current ? undefined : index;
-    const top=following.current ? Math.max(0,geometry.current.total-(list.current?.clientHeight ?? 0)) : geometry.current.offset(index);
+    target.current=following.current ? undefined : {index,inside};
+    const top=following.current ? Math.max(0,geometry.current.total-(list.current?.clientHeight ?? 0)) : geometry.current.offset(index)+(inside ?? 0);
     list.current?.scrollTo({top,behavior:"auto"});
     expectedScroll.current=list.current?.scrollTop;
     setViewport(old=>({...old,top,version:old.version+1}));schedule();
@@ -88,6 +90,11 @@ export function useTranscriptViewport(items: {key:string}[], list:RefObject<HTML
   const g=geometry.current;
   const top=following.current ? Math.max(0,g.total-viewport.height) : viewport.top;
   return {enabled,register,onScroll:schedule,scrollToIndex,
+    anchor: () => {
+      const top=list.current?.scrollTop ?? 0;
+      const index=g.at(top);
+      return {index,inside:top-g.offset(index)};
+    },
     programmaticScroll:()=>{
       const expected=expectedScroll.current;
       if(expected!==undefined && Math.abs((list.current?.scrollTop ?? -1)-expected)<1)return true;

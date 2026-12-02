@@ -45,7 +45,7 @@ def history_roundtrip(url,tmp_path):
             db.add(old.SegmentRevision(id='v',session_id='s',stream_id='r',sentence_id='sentence',source_revision=7,
                 start_ms=5,end_ms=500,text='작업기억 working memory',mode='real'));db.flush()
             db.add(old.Translation(id='t',segment_id='v',source_revision=7,translation_revision=3,text='工作记忆',mode='real'));db.commit()
-        for action,revision,has_language in [('upgrade','head',True),('downgrade','0002',False),('upgrade','head',True)]:
+        for action,revision,has_language in [('upgrade','0005',True),('downgrade','0002',False),('upgrade','0005',True)]:
             migrate(action,revision)
             with engine.connect() as conn:
                 assert conn.execute(text('SELECT text, source_revision FROM segment_revisions')).one()==('작업기억 working memory',7)

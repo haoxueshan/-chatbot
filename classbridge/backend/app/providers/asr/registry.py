@@ -60,8 +60,8 @@ def get_provider(name):
     return REGISTRY[name]
 
 
-register(ProviderDefinition('aliyun','阿里云 Qwen','qwen-audio-3.1-asr-flash-streaming','DASHSCOPE_API_KEY',AliyunASRAdapter,AliyunOptions))
+register(ProviderDefinition('aliyun','阿里云 Qwen','qwen-audio-3.1-asr-flash-streaming','DASHSCOPE_API_KEY',AliyunASRAdapter,AliyunOptions,languages=('ko','en','zh')))
 from .soniox import SonioxASRAdapter
-register(ProviderDefinition('soniox','Soniox','stt-rt-v6','SONIOX_API_KEY',SonioxASRAdapter,SonioxOptions))
+register(ProviderDefinition('soniox','Soniox','stt-rt-v6','SONIOX_API_KEY',SonioxASRAdapter,SonioxOptions,languages=('ko','en','zh')))
 register(ProviderDefinition('elevenlabs','ElevenLabs Scribe v3 Live','scribe-v3-live','ELEVENLABS_API_KEY',None,NoOptions))
 register(ProviderDefinition('deepgram','Deepgram Nova-3','nova-3','DEEPGRAM_API_KEY',None,NoOptions))

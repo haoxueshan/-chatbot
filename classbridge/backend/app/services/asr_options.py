@@ -2,12 +2,12 @@
 from typing import Literal
 import unicodedata
 
-ASRLanguageMode = Literal['auto', 'ko_en', 'ko']
+ASRLanguageMode = Literal['auto', 'ko_en', 'ko', 'zh']
 
 
 def asr_language_hints(mode):
     # Hints are recognition input languages, never the Chinese translation target.
-    return {'ko_en': ['ko', 'en'], 'ko': ['ko']}.get(mode)
+    return {'ko_en': ['ko', 'en'], 'ko': ['ko'], 'zh': ['zh']}.get(mode)
 
 
 def asr_vocabulary_report(terms, weight=2):

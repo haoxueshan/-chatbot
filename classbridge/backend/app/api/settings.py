@@ -8,7 +8,9 @@ from app.config import settings
 from app.models import User, ASRProfile
 from app.services.asr_options import ASRLanguageMode, asr_vocabulary_report
 
-from app.services.translation_languages import SupportedTargetLanguage, target_code
+from app.services.translation_languages import (
+    SupportedTargetLanguage, TargetLanguages, default_target_codes, legacy_target, requested_target_codes, target_code,
+)
 
 router = APIRouter(prefix='/api/settings', tags=['Settings'])
 
@@ -19,6 +21,7 @@ class Preferences(BaseModel):
     subtitle_size: int = Field(default=24, ge=18, le=44)
     show_original: bool = True
     target_language: SupportedTargetLanguage = 'zh-CN'
+    target_languages: TargetLanguages = Field(default_factory=list)
     asr_language_mode: ASRLanguageMode = 'auto'
     asr_hotword_weight: Literal[2,3,4] = 2
     asr_context: str = Field(default='',max_length=400)
@@ -50,8 +53,9 @@ def read_settings(user: User = Depends(current_user), db: DBSession = Depends(ge
     preferences={**Preferences().model_dump(), **{k:v for k,v in (user.settings or {}).items() if k in Preferences.model_fields}}
     if preferences.get('ui_language') not in ('zh-CN', 'en', 'ko'):
         preferences['ui_language'] = 'zh-CN'
-    try:target_code(preferences['target_language'])
+    try:languages=default_target_codes(user.settings or {})
     except ValueError as exc:raise HTTPException(422,detail=str(exc))
+    preferences.update(target_languages=languages, target_language=legacy_target(languages))
     report=asr_vocabulary_report(preferences.get('terms',[]),preferences['asr_hotword_weight'])
     from app.providers.aliyun import AliyunProvider, ProviderError
     from app.services.asr_profiles import bootstrap,configuration_status
@@ -64,6 +68,7 @@ def read_settings(user: User = Depends(current_user), db: DBSession = Depends(ge
     except ProviderError as exc:aliyun_error={'code':exc.code,'message':exc.message}
     return {**preferences, 'asr_terms_status':{'enabled_count':len(report['vocabulary']),'skipped':report['skipped']},
       'translation_runtime': translation_runtime_status(),
+      'multilingual_subtitles_enabled': settings.multilingual_subtitles_enabled,
       'audio_runtime': settings.audio_runtime(),
       'real_ready': config_error is None, 'configuration_error':config_error,
       'default_asr_profile_id':profile.id if profile else None,'aliyun_services_error':aliyun_error,
@@ -77,6 +82,13 @@ def read_settings(user: User = Depends(current_user), db: DBSession = Depends(ge
 def update_settings(body: Preferences, user: User = Depends(current_user), db: DBSession = Depends(get_db)):
     # Old clients may still submit the removed key: Pydantic ignores it, and a
     # normal save drops only that retired value, preserving speaker maps etc.
-    user.settings = {**{k:v for k,v in (user.settings or {}).items() if k!='asr_assist_enabled'}, **body.model_dump(exclude_unset=True)}
+    changed = body.model_dump(exclude_unset=True)
+    if {'target_language', 'target_languages'} & body.model_fields_set:
+        try:
+            languages = requested_target_codes(body, lambda: default_target_codes(user.settings or {}))
+        except ValueError as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+        changed.update(target_languages=languages, target_language=legacy_target(languages))
+    user.settings = {**{k:v for k,v in (user.settings or {}).items() if k!='asr_assist_enabled'}, **changed}
     db.add(user); db.commit()
     return read_settings(user,db)
