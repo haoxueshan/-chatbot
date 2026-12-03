@@ -6,7 +6,8 @@ import type { ChatReply, Citation, Document, Mode } from "../lib/types";
 
 export type ChatLayout = "transcript" | "balanced" | "focus";
 type Scope = "session" | "recent" | "documents" | "history";
-type Question = { question: string; scope: Scope; document_ids: string[] };
+type AnswerLanguage = "auto" | "zh-CN" | "en" | "ko";
+type Question = { question: string; scope: Scope; document_ids: string[]; answer_language?: AnswerLanguage };
 type Reply = ChatReply & { id: string };
 type HistoryRow = Reply & { question: string };
 type Turn = {
@@ -42,16 +43,24 @@ const AnswerMarkdown = memo(function AnswerMarkdown({ answer }: { answer: string
   </div>;
 });
 
-export function Chat({ sessionId, mode, onCitation, layout = "transcript", onLayout, onToggleFocus }: {
+export function Chat({ sessionId, mode, kind, onCitation, layout = "transcript", onLayout, onToggleFocus }: {
   sessionId?: string;
   mode: Mode;
+  kind?: string;
   onCitation: (c: Citation) => void;
   layout?: ChatLayout;
   onLayout?: (layout: ChatLayout) => void;
   onToggleFocus?: () => void;
 }) {
   const { t } = useI18n();
+  const { language } = useI18n();
   const [draft, setDraft] = useState("");
+  const [answerLanguage, setAnswerLanguage] = useState<AnswerLanguage>(() => {
+    try {
+      const saved = localStorage.getItem("classbridge.answers.language");
+      return saved === "zh-CN" || saved === "en" || saved === "ko" ? saved : "auto";
+    } catch { return "auto"; }
+  });
   const [scope, setScope] = useState<Scope>(sessionId ? "session" : "history");
   const [history, setHistory] = useState<Turn[]>([]);
   const [historyState, setHistoryState] = useState<"loading" | "ready" | "failed">("loading");
@@ -201,7 +210,7 @@ export function Chat({ sessionId, mode, onCitation, layout = "transcript", onLay
   }
 
   const currentQuery = (question: string): Question => ({
-    question, scope, document_ids: scope === "documents" && documentsState === "ready" ? selected : [],
+    question, scope, ...(answerLanguage === "auto" ? {} : { answer_language: answerLanguage }), document_ids: scope === "documents" && documentsState === "ready" ? selected : [],
   });
   const sendDraft = () => send(currentQuery(draft), undefined, true);
   const cannotSend = busy || !!questionError(currentQuery(draft));
@@ -227,6 +236,13 @@ export function Chat({ sessionId, mode, onCitation, layout = "transcript", onLay
           {sessionId && <><option value="session">{t("chat.session")}</option><option value="recent">{t("chat.recent")}</option></>}
           <option value="documents">{t("chat.documents")}</option>
           <option value="history">{t("chat.history")}</option>
+        </select>
+        <select aria-label={t("workspace.answerLanguage")} value={answerLanguage}
+          onChange={event => setAnswerLanguage(event.target.value as AnswerLanguage)}>
+          <option value="auto">{t("subtitles.auto")}</option>
+          {(["zh-CN", "en", "ko"] as const).map(code => <option key={code} value={code}>
+            {new Intl.DisplayNames(language, { type: "language" }).of(code)}
+          </option>)}
         </select>
         {onLayout && <select className="chat-layout-select" aria-label={t("chat.layout")} value={layout} onChange={event => {
           rememberReadingPosition();
@@ -282,12 +298,12 @@ export function Chat({ sessionId, mode, onCitation, layout = "transcript", onLay
           <span className="chat-spark"><Sparkles size={22} aria-hidden="true"/></span>
           <h3>{t("chat.heading")}</h3>
           <p>{t("chat.intro")} {t("chat.evidence")}</p>
-          {(["chat.suggestion1", "chat.suggestion2", "chat.suggestion3"] as const).map(key => {
-            const query = currentQuery(t(key));
-            return <button key={key} type="button" onClick={() => send(query)} disabled={busy || !!questionError(query)}>
-              <MessageSquare size={14} aria-hidden="true"/> {query.question}
-            </button>;
-          })}
+          {(["chat.suggestion1", "chat.suggestion2", "chat.suggestion3", "workspace.summaryQuestion",
+            ...(kind === "meeting" ? ["workspace.actionQuestion" as const] : [])] as const).map(key =>
+            <button key={key} type="button" disabled={busy} onClick={() => {
+              setDraft(t(key)); setValidation(null); composer.current?.focus();
+            }}><MessageSquare size={14} aria-hidden="true"/> {t(key)}</button>)}
+
         </div>}
         {turns.map(turn => <article className="chat-turn" data-chat-turn={turn.key} key={turn.key}>
           <p className="user-bubble">{turn.question}</p>

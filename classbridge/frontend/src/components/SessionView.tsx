@@ -1,5 +1,5 @@
 import { translationLanguageLabel, type TargetLanguage } from "../lib/translationLanguages";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
   Check,
@@ -30,12 +30,15 @@ import { TranslationTargetPicker } from "./TranslationTargetPicker";
 import { CaptureStatus } from "./CaptureStatus";
 import { finalizationLabel } from "../lib/captureLifecycle";
 import { asrLanguageKeys, type ASRLanguageMode } from "../lib/asrLanguages";
-import type { Citation, Preferences, Session, Stage } from "../lib/types";
+import type { Citation, Preferences, Segment, Session, Stage } from "../lib/types";
 import { Chat, type ChatLayout } from "./Chat";
-import { DocumentPreview, Library } from "./Library";
+import { DeferredView } from "./DeferredView";
 import { Dialog } from "./ui/dialog";
 import { ASRSelector } from "./ASRModels";
 import { useI18n } from "../i18n/I18nProvider";
+
+const loadSessionLibrary = () => import("./Library").then(module => module.Library);
+const loadDocumentPreview = () => import("./Library").then(module => module.DocumentPreview);
 
 function sourceReferences(
   item: unknown,
@@ -86,7 +89,8 @@ function stageEvidence(stage: Stage) {
   return { links, key };
 }
 
-function StagePanel({ stages, generate, busy, jump }: {
+function StagePanel({ stages, segments, generate, busy, jump }: {
+  segments: Segment[];
   stages: Stage[];
   generate: () => void;
   busy: boolean;
@@ -98,6 +102,12 @@ function StagePanel({ stages, generate, busy, jump }: {
   useEffect(() => {
     if (latest) setOpenStages(current => current[latest] === undefined ? { ...current, [latest]: true } : current);
   }, [latest]);
+  const evidence = useMemo(() => {
+    const times = new Map<string, Segment>();
+    for (const row of segments) if (row.source_final) times.set(`${row.sentence_id}:${row.source_revision}`, row);
+    return times;
+  }, [segments]);
+  const expand = (open: boolean) => setOpenStages(Object.fromEntries(stages.map(stage => [stage.id, open])));
   return (
     <div className="stage-panel">
       <div className="panel-intro">
@@ -108,14 +118,22 @@ function StagePanel({ stages, generate, busy, jump }: {
           {t("stage.generate")}
         </button>
       </div>
+      {stages.length > 1 && <div className="stage-expand">
+        <button type="button" className="text-button" onClick={() => expand(true)}>{t("workspace.expandAll")}</button>
+        <button type="button" className="text-button" onClick={() => expand(false)}>{t("workspace.collapseAll")}</button>
+      </div>}
       {stages.length ? stages.map((s, index) => {
         const open = openStages[s.id] ?? s.id === latest;
         const { links, key } = stageEvidence(s);
+        const cited = Array.from(links.keys(), id => evidence.get(id));
+        const range = cited.length > 0 && cited.every(row => row !== undefined)
+          ? `${formatTime(Math.min(...cited.map(row => row!.start_ms)))}–${formatTime(Math.max(...cited.map(row => row!.end_ms)))}` : "";
         return <details className="stage-card" key={s.id} open={open} onToggle={event => {
           const expanded = event.currentTarget.open;
           if (expanded !== open) setOpenStages(current => ({ ...current, [s.id]: expanded }));
         }}>
           <summary className="stage-heading">
+            {range && <small title={t("workspace.referenceTime")}>{range}</small>}
             <span>{s.topic && !/^(none|null|undefined)$/i.test(s.topic.trim()) ? s.topic : t("stage.number", { count: index + 1 })}</span>
             <ChevronDown className="disclosure-chevron" size={14} aria-hidden="true"/>
           </summary>
@@ -172,6 +190,7 @@ export function SessionView({
   changeTargets,
   onActivity,
   refresh,
+  refreshStatus = refresh,
   back,
   notify,
   openSession,
@@ -183,6 +202,7 @@ export function SessionView({
   changeTargets?: (languages: TargetLanguage[]) => Promise<void>;
   onActivity: (active: boolean) => void;
   refresh: () => void;
+  refreshStatus?: () => void;
   back: () => void;
   notify: (m: string) => void;
   openSession: (id: string) => void;
@@ -201,10 +221,10 @@ export function SessionView({
   useEffect(()=>setSelectedModel(session.asr_profile_id || ""),[session.id,session.asr_profile_id]);
   const deviceGeneration=useRef(0);
   const devicesMounted=useRef(true);
-  const live = useLive(session, refresh, {
+  const live = useLive(session, refreshStatus, {
     deviceId: microphoneId,
     processingMode: preferences.audio_processing_mode || "standard",
-  }, preferences.audio_runtime);
+  }, preferences.audio_runtime, refresh);
   const refreshMicrophones = () => {
     const generation=++deviceGeneration.current;
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.enumerateDevices) {
@@ -242,6 +262,19 @@ export function SessionView({
     [exportBusy, setExportBusy] = useState(false),
     [documentsOpen, setDocumentsOpen] = useState(false);
   const [chatLayout, setChatLayout] = useState<ChatLayout>("transcript");
+  const knowledgeBeforePreset = useRef<{ tab: typeof tab; sideTab: typeof sideTab; sidebar: boolean; focus: boolean; chatLayout: ChatLayout }>();
+  const applyKnowledgePreset = (panel: "summary" | "chat" | null) => {
+    if (panel) {
+      knowledgeBeforePreset.current ??= { tab, sideTab, sidebar, focus, chatLayout };
+      setFocus(false); setSidebar(true); setTab(panel); setSideTab(panel);
+      setChatLayout(panel === "chat" ? "balanced" : "transcript");
+    } else if (knowledgeBeforePreset.current) {
+      const previous = knowledgeBeforePreset.current;
+      setTab(previous.tab); setSideTab(previous.sideTab); setSidebar(previous.sidebar);
+      setFocus(previous.focus); setChatLayout(previous.chatLayout);
+      knowledgeBeforePreset.current = undefined;
+    }
+  };
   const previousChatLayout = useRef<Exclude<ChatLayout, "focus">>("transcript");
   const changeChatLayout = (layout: ChatLayout) => {
     if (layout === "focus") {
@@ -258,9 +291,9 @@ export function SessionView({
     return () => onActivity(false);
   }, [live.active, live.settling, onActivity]);
   useEffect(() => {
-    const timer = setInterval(refresh, 5000);
+    const timer = setInterval(() => { if (!document.hidden) refreshStatus(); }, 5000);
     return () => clearInterval(timer);
-  }, [refresh]);
+  }, [refreshStatus]);
   const jump = (sentenceId: string) => {
     setTab("subtitles");
     setSubtitleJump(previous => ({ id: sentenceId, token: (previous?.token ?? 0) + 1 }));
@@ -303,7 +336,7 @@ export function SessionView({
     try {
       await post(`/sessions/${session.id}/summarize`);
       notify(t("sessionDetails.summaryQueued"));
-      refresh();
+      refreshStatus();
     } catch (e) {
       notify(t("common.error"));
     } finally {
@@ -342,7 +375,7 @@ export function SessionView({
         await new Promise((resolve) => setTimeout(resolve, 1000));
       }
       notify(t("sessionDetails.exportPending"));
-      refresh();
+      refreshStatus();
     } catch (e) {
       notify(t("common.error"));
     } finally {
@@ -442,7 +475,7 @@ export function SessionView({
             {session.mode==="real" && <ASRSelector value={selectedModel} historical={session.asr_snapshot?.display_name}
               disabled={live.active || live.settling || modelBusy || ["preparing","recording","processing"].includes(session.status)}
               onChange={id=>{setModelBusy(true);void request(`/sessions/${session.id}/asr-profile`,{method:"PATCH",body:JSON.stringify({asr_profile_id:id})})
-                .then(()=>{setSelectedModel(id);refresh();}).catch(e=>notify(e.message)).finally(()=>setModelBusy(false));}}/>}
+                .then(()=>{setSelectedModel(id);refreshStatus();}).catch(e=>notify(e.message)).finally(()=>setModelBusy(false));}}/>}
             {session.asr_streams?.length ? <details><summary>{t("sessionDetails.history")}</summary>{session.asr_streams.map(s=><p key={s.stream_id} className="tiny muted">{formatTime(s.offset_ms)} · {s.snapshot?.provider || t("sessionDetails.legacy")} / {s.snapshot?.model_id || t("sessionDetails.unknownModel")}{s.snapshot?.provenance==="legacy_environment_assumed"?t("sessionDetails.assumed"):""}</p>)}</details> : null}
             <p className="session-full-title">{session.title}</p>
             <button
@@ -740,7 +773,7 @@ export function SessionView({
                   try {
                     await post(`/sessions/${session.id}/reprocess`);
                     notify(t("sessionDetails.reprocessQueued"));
-                    refresh();
+                    refreshStatus();
                   } catch (e) {
                     notify(t("common.error"));
                   }
@@ -833,7 +866,7 @@ export function SessionView({
       <div
         className={`session-body ${!sidebar ? "side-collapsed" : ""} mobile-${tab} ${!focus && sideTab === "chat" && chatLayout === "balanced" ? "chat-balanced" : ""}`}
       >
-        <SubtitleWorkspace key={session.id} sessionId={session.id} notify={notify} segments={live.segments} gaps={live.gaps} languages={live.targetLanguages}
+        <SubtitleWorkspace onKnowledgePreset={applyKnowledgePreset} key={session.id} sessionId={session.id} notify={notify} segments={live.segments} gaps={live.gaps} languages={live.targetLanguages}
           fullscreenControls={<><span>{t(live.active && !live.preparing && !live.flushing ? "capture.recording" :
             live.flushing ? "capture.flushing" : `capture.${live.connection}`)} · {formatTime(live.elapsed)}</span>{captureControls}</>}
           showSource={preferences.show_original} jump={subtitleJump} fontSize={preferences.subtitle_size || 24} demo={session.mode === "demo"}
@@ -864,7 +897,7 @@ export function SessionView({
                                 },
                               }),
                             });
-                            refresh();
+                            refreshStatus();
                           } catch (e) {
                             notify(t("common.error"));
                           }
@@ -902,6 +935,7 @@ export function SessionView({
           >
             <StagePanel
               stages={session.stages || []}
+              segments={live.segments}
               busy={busy}
               generate={() => void summarize()}
               jump={(id, revision) => void jumpEvidence(id, revision)}
@@ -913,6 +947,7 @@ export function SessionView({
             <Chat
               sessionId={session.id}
               mode={session.mode}
+              kind={session.kind}
               onCitation={citation}
               layout={chatLayout}
               onLayout={changeChatLayout}
@@ -999,13 +1034,9 @@ export function SessionView({
         </details>
       )}
       {selectedSource?.kind === "document" && selectedSource.document_id && (
-        <DocumentPreview
-          documentId={selectedSource.document_id}
-          chunkId={selectedSource.chunk_id}
-          page={selectedSource.page}
-          quote={selectedSource.quote}
-          close={() => setSelectedSource(null)}
-        />
+        <DeferredView key="document-preview" load={loadDocumentPreview} props={{ documentId: selectedSource.document_id,
+          chunkId: selectedSource.chunk_id, page: selectedSource.page, quote: selectedSource.quote,
+          close: () => setSelectedSource(null) }}/>
       )}
       {documentsOpen && (
         <Dialog title={t("sessionTools.documents")} className="session-documents" close={() => setDocumentsOpen(false)}>
@@ -1019,11 +1050,8 @@ export function SessionView({
                 <X size={20} />
               </button>
             </div>
-            <Library
-              sessionId={session.id}
-              defaultMode={session.mode}
-              notify={notify}
-            />
+            <DeferredView key="session-library" load={loadSessionLibrary} props={{ sessionId: session.id,
+              defaultMode: session.mode, notify }}/>
         </Dialog>
       )}
       {selectedSource?.kind === "sentence" && (

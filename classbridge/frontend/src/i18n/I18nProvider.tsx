@@ -14,10 +14,11 @@ const Context = createContext<I18nContextValue>({
   language: "zh-CN", setLanguage: () => {}, t: (key, params) => translate("zh-CN", key, params),
   saving: false, failed: false,
 });
-export function I18nProvider({ children, persist, userId }: {
+export function I18nProvider({ children, persist, userId, loadPreferences }: {
   children: ReactNode;
   persist?: (language: UILanguage) => Promise<void>;
   userId?: string;
+  loadPreferences?: () => Promise<{ ui_language?: unknown }>;
 }) {
   const [language, update] = useState<UILanguage>(readLanguage);
   const [saving, setSaving] = useState(false);
@@ -37,7 +38,8 @@ export function I18nProvider({ children, persist, userId }: {
     setFailed(false);
     if (!userId) return;
     let cancelled = false;
-    void request<{ ui_language?: unknown }>("/settings").then(value => {
+    const settings = loadPreferences ? loadPreferences() : request<{ ui_language?: unknown }>("/settings");
+    void settings.then(value => {
       if (cancelled || version !== revision.current) return;
       const next = isUILanguage(value.ui_language) ? value.ui_language : readLanguage();
       update(next);
@@ -46,7 +48,7 @@ export function I18nProvider({ children, persist, userId }: {
       if (!cancelled && version === revision.current) setFailed(true);
     });
     return () => { cancelled = true; };
-  }, [userId]);
+  }, [userId, loadPreferences]);
   const setLanguage = useCallback((next: UILanguage) => {
     if (!isUILanguage(next)) return;
     update(next);

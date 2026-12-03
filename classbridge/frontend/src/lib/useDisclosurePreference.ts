@@ -1,6 +1,6 @@
 import { useState } from "react";
 
-export function useDisclosurePreference(section: "folders" | "recent") {
+export function useDisclosurePreference(section: "folders" | "recent" | "pinned") {
   const key = "classbridge.sidebar." + section + ".v1";
   const [expanded, setExpanded] = useState(() => {
     try { return window.localStorage.getItem(key) !== "closed"; }

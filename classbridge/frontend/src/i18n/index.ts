@@ -1,3 +1,4 @@
+import { p8Zh, p8En, p8Ko } from "./workspace";
 import { subtitlesZh, subtitlesEn, subtitlesKo } from "./subtitles";
 import { sessionExtraZh, sessionExtraEn, sessionExtraKo } from "./sessionExtra";
 import { sessionDetailsZh, sessionDetailsEn, sessionDetailsKo } from "./sessionDetails";
@@ -46,6 +47,7 @@ export const zhCN = {
   ...libraryZh,
   ...foldersZh,
   ...homeZh,
+  ...p8Zh,
   ...newSessionZh,
   ...chatZh,
   ...subtitlesZh,
@@ -122,6 +124,7 @@ export const en: Locale = {
   ...libraryEn,
   ...foldersEn,
   ...homeEn,
+  ...p8En,
   ...newSessionEn,
   ...chatEn,
   ...subtitlesEn,
@@ -196,6 +199,7 @@ export const ko: Locale = {
   ...libraryKo,
   ...foldersKo,
   ...homeKo,
+  ...p8Ko,
   ...newSessionKo,
   ...chatKo,
   ...subtitlesKo,

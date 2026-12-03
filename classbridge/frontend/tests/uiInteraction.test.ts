@@ -306,6 +306,10 @@ for (const order of ["history-first", "post-first"] as const) test("Q&A keeps li
   const locations: unknown[] = [];
   const view = await mount(h(Chat, { sessionId:"lesson",mode:"demo",onCitation(citation: unknown){locations.push(citation);} }));
   await click("刚才的核心观点是什么？", view.container);
+  assert.equal(view.container.querySelector<HTMLTextAreaElement>(".chat-compose textarea")!.value, "刚才的核心观点是什么？");
+  assert.equal(view.container.querySelectorAll(".chat-turn").length, 0);
+  await act(async () => view.container.querySelector<HTMLFormElement>(".chat-compose")!
+    .dispatchEvent(new dom.Event("submit", { bubbles: true, cancelable: true })));
   const pending = view.container.querySelector(".chat-turn");
   const reply = { id:"current", question:"刚才的核心观点是什么？", answer:"**可信的文字**\n\n<img onerror='bad'>\n\n![remote](https://example.invalid/pixel)\n\n[unsafe](javascript:bad)", mode:"demo", citations:[source] };
   const older = { ...reply, id:"older", question:"历史问题" };
@@ -381,7 +385,7 @@ function setupApi() {
         ? { id: "u", username: "test" }
         : String(url).endsWith("/settings")
           ? preferences
-          : String(url).endsWith("/sessions")
+          : /\/sessions(?:\?|$)/.test(String(url))
             ? [lesson, other]
             : String(url).includes("/sessions/lesson")
               ? lesson
@@ -430,6 +434,73 @@ afterEach(async () => {
   setupApi();
 });
 after(async () => dom.happyDOM.close());
+
+test("session metadata reads coalesce and a sequence gap restores subtitles without reconnecting", async () => {
+  const fallback = globalThis.fetch;
+  let statusReads = 0, snapshots = 0, preferenceReads = 0;
+  let finishStatus!: (response: Response) => void;
+  const original = { sentence_id: "before-clear", stream_id: "old", start_ms: 0, end_ms: 500,
+    source_revision: 1, source_status: "final", status: "final", text: "清空前的字幕" };
+  const restored = { ...original, sentence_id: "restored", stream_id: "new", text: "补回的字幕" };
+  const fresh = { ...restored, sentence_id: "fresh", start_ms: 1000, end_ms: 1500, text: "新的实时字幕" };
+  globalThis.fetch = async (url, init) => {
+    const path = String(url).split("?")[0];
+    if (path.endsWith("/settings")) preferenceReads++;
+    if (path.endsWith("/sessions/other/status")) {
+      statusReads++;
+      return new Promise<Response>(resolve => { finishStatus = resolve; });
+    }
+    if (path.endsWith("/sessions/other")) {
+      snapshots++;
+      return json(snapshots === 1 ? { ...other, event_seq: 1, segments: [original] }
+        : { ...other, event_seq: 5, cleared_seq: 3, segments: [restored, fresh] });
+    }
+    return fallback(url, init);
+  };
+  dom.history.replaceState(null, "", "/#session/other");
+  const view = await mount(h(App));
+  const socket = Socket.instances.at(-1)!;
+  assert.equal(snapshots, 1, "one detail read on initial navigation");
+  assert.equal(preferenceReads, 1, "account language and preferences share one read");
+  assert.match(socket.url, /after_seq=1/);
+  await act(async () => {
+    socket.open();
+    socket.event({ type: "session.state", event_seq: 2, event_id: "state", session_id: "other", state: "stopped" });
+    socket.event({ type: "session.state", event_seq: 0, event_id: "status", session_id: "other", state: "stopped" });
+  });
+  assert.equal(snapshots, 1);
+  assert.equal(statusReads, 1);
+  await act(async () => finishStatus(json({ id: "other", event_seq: 5, captured_ms: 1200 })));
+  assert.match(view.container.textContent!, /清空前的字幕/);
+  await act(async () => socket.event({ ...fresh, type: "transcript.final", event_seq: 5, event_id: "new", session_id: "other" }));
+  assert.equal(snapshots, 2);
+  assert.equal(Socket.instances.length, 1);
+  assert.match(view.container.textContent!, /补回的字幕/);
+  assert.match(view.container.textContent!, /新的实时字幕/);
+  assert.doesNotMatch(view.container.textContent!, /清空前的字幕/);
+  await act(async () => socket.event({ type: "session.state", event_seq: 0, event_id: "waiting",
+    session_id: "other", state: "recording" }));
+  assert.equal(statusReads, 2);
+  await act(async () => finishStatus(new Response('{"detail":"expired"}', { status: 401 })));
+  assert.equal(socket.closed, false, "background HTTP errors cannot close the capture socket");
+});
+
+test("subtitle presets preserve input languages and current time and scroll settings", async () => {
+  const { applySubtitlePreset, initialDisplayDefaults } = await import("../src/lib/subtitleLayout");
+  const targets = ["ko", "en", "ja"] as const;
+  const display = { ...initialDisplayDefaults, source: true, active: "source" as const, ratios: {},
+    hidden: ["ko" as const], reading: { source: { size: 22, time: false } }, sync: true };
+  const split = applySubtitlePreset(display, "bilingual", [...targets], "en")!;
+  assert.deepEqual(split.hidden, ["ko", "ja"]);
+  assert.equal(split.reading, display.reading);
+  assert.equal(split.sync, true);
+  assert.deepEqual(targets, ["ko", "en", "ja"]);
+  assert.equal(applySubtitlePreset(display, "translation", []), null);
+  const projection = applySubtitlePreset(display, "projection", [...targets])!;
+  assert.equal(projection.reading.source?.size, 32);
+  assert.equal(projection.reading.source?.time, false);
+  assert.equal(display.reading.source.size, 22);
+});
 
 test("ASR management CRUD, local checks and selectable-list refresh never silently run paid checks", async () => {
   let profiles:any[]=[];
@@ -723,7 +794,7 @@ test("new-session failure remains retryable; idle Escape dismisses with valid ac
   assert.equal(closed, 1);
 });
 
-test("unmounting library clears its polling interval", async () => {
+test("library polls only while a document is processing and unmount clears the interval", async () => {
   const realSet = globalThis.setInterval,
     realClear = globalThis.clearInterval;
   const pending = new Set();
@@ -737,6 +808,13 @@ test("unmounting library clears its polling interval", async () => {
     return realClear(id);
   }) as any;
   try {
+    const idle = await mount(h(Library, { notify() {} }));
+    assert.equal(pending.size, 0);
+    await idle.render(null);
+    const fallback = globalThis.fetch;
+    globalThis.fetch = async (url, init) => String(url).endsWith("/documents")
+      ? json([{ id: "processing", filename: "notes.pdf", status: "parsing" }])
+      : fallback(url, init);
     const view = await mount(h(Library, { notify() {} }));
     assert.equal(pending.size, 1);
     await view.render(null);
@@ -830,7 +908,7 @@ test("dashboard opens correct session and creates each original kind with actual
     await act(async () => row.click());
   assert.deepEqual(selected, ["lesson", "other"]);
   assert.deepEqual(kinds, ["classroom", "meeting", "interview"]);
-  assert.match(view.container.textContent!, /2 分钟/);
+  assert.match(view.container.textContent!, /2[ \u00a0]*分钟/);
   assert.match(view.container.textContent!, /模拟演示/);
   assert.ok(!view.container.textContent!.includes("准确率"));
 });
@@ -851,6 +929,8 @@ test("batch selection retains failed moves, clears successful moves and resets o
     },
   };
   const view = await mount(h(Home, props));
+  assert.equal(view.container.querySelector(".session-select"), null);
+  await click("批量选择", view.container);
   const check = () => view.container.querySelector<HTMLInputElement>('[aria-label="选择前100个会话"]')!;
   await act(async () => check().click());
   const target = view.container.querySelector<HTMLSelectElement>('[aria-label="批量移动目标文件夹"]')!;
@@ -961,6 +1041,21 @@ test("settings section navigation keeps unsaved subtitle preferences and focuses
   let scrolls=0;target.scrollIntoView=()=>{scrolls++;};
   await click("识别模型");
   assert.equal(document.activeElement,target);assert.equal(scrolls,1);assert.equal(slider.value,"32");
+});
+
+test("system settings distinguish saved capture diagnostics from live API state", async () => {
+  const fallback = globalThis.fetch;
+  globalThis.fetch = async (url, init) => String(url).endsWith("/health")
+    ? json({ version: "1.0.0", database: "connected", task_mode: "local" }) : fallback(url, init);
+  const view = await mount(h(Settings, { preferences, save: async () => {}, lastDiagnostic: {
+    event_seq: 1, event_id: "last", session_id: lesson.id, type: "session.state",
+    diagnostics: { received_audio_ms: 600, sent_audio_ms: 600, queued_audio_ms: 0, last_audio_age_ms: null,
+      last_transcript_age_ms: 25, input_dbfs: -24, transcript_events: 4, source_lookup_p95_ms: 3.4 },
+  } }));
+  const system = view.container.querySelector("#settings-services")!;
+  assert.match(system.textContent!, /可达/);
+  assert.match(system.textContent!, /已保存的采集快照/);
+  assert.match(system.querySelector(".capture-diagnostics")!.textContent!, /3\.4 ms/);
 });
 
 test("locale-only preferences refresh preserves unsaved settings", async () => {

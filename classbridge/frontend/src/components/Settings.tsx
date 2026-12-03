@@ -1,3 +1,5 @@
+import { displayDefaultsKey, initialDisplayDefaults, readDisplayDefaults, subtitleLayouts, type SubtitleLayout } from "../lib/subtitleLayout";
+import { request } from "../lib/api";
 import { TranslationTargetPicker } from "./TranslationTargetPicker";
 import { sessionTargetLanguages, translationLanguages, translationLanguageLabel, formatTranslationTerms, parseTranslationTerms, type TargetLanguage } from "../lib/translationLanguages";
 import { useEffect, useRef, useState } from "react";
@@ -15,18 +17,24 @@ import {
 import { Button } from "./ui/button";
 import { Card } from "./ui/card";
 import { Textarea } from "./ui/input";
-import type { Preferences } from "../lib/types";
+import type { BridgeEvent, Preferences } from "../lib/types";
 import { classroomPreset } from "../lib/classroomPreset";
 import { asrLanguageKeys, type ASRLanguageMode } from "../lib/asrLanguages";
 import { ASRModels } from "./ASRModels";
 import { LanguageSwitcher } from "./LanguageSwitcher";
 import { useI18n } from "../i18n/I18nProvider";
+import { CaptureDiagnostics } from "./CaptureDiagnostics";
 export function Settings({
   preferences,
   save,
+  collapsed, toggleCollapsed, accountId, lastDiagnostic,
 }: {
   preferences: Preferences;
   save: (p: Preferences) => Promise<void>;
+  collapsed?: boolean;
+  toggleCollapsed?: () => void;
+  accountId?: string;
+  lastDiagnostic?: BridgeEvent | null;
 }) {
   const { t, language } = useI18n();
   const [savedTargets, setSavedTargets] = useState(() => sessionTargetLanguages(preferences));
@@ -34,6 +42,27 @@ export function Settings({
     [terms, setTerms] = useState(""),
     [busy, setBusy] = useState(false),
     [message, setMessage] = useState("");
+  const [visual, setVisual] = useState(readDisplayDefaults);
+  const [compact, setCompact] = useState(() => {
+    try { return localStorage.getItem("classbridge.sessions.compact") === "true"; } catch { return false; }
+  });
+  const [answerLanguage, setAnswerLanguage] = useState(() => {
+    try { return localStorage.getItem("classbridge.answers.language") ?? "auto"; } catch { return "auto"; }
+  });
+  const [remember, setRemember] = useState(() => {
+    try { return !!accountId && localStorage.getItem(`classbridge.creation.remember:${accountId}`) === "true"; } catch { return false; }
+  });
+  const [health, setHealth] = useState<{ version: string; database: string; task_mode: string } | "failed" | null>(null);
+  const probe = (signal?: AbortSignal) => {
+    void request<{ version: string; database: string; task_mode: string }>("/health", { signal })
+      .then(value => { if (!signal?.aborted) setHealth(value?.version ? value : "failed"); })
+      .catch(() => { if (!signal?.aborted) setHealth("failed"); });
+  };
+  useEffect(() => {
+    const controller = new AbortController();
+    probe(controller.signal);
+    return () => controller.abort();
+  }, []);
   const previousPreferences = useRef<Preferences | null>(null);
   useEffect(() => {
     const { ui_language: _language, ...current } = preferences;
@@ -52,6 +81,15 @@ export function Settings({
       const { target_language, target_languages, ...other } = draft;
       await save({ ...other, terms: parsed, ...(preferences.multilingual_subtitles_enabled
         ? { target_languages: sessionTargetLanguages(draft) } : target_language ? { target_language } : {}) });
+      try {
+        localStorage.setItem(displayDefaultsKey, JSON.stringify(visual));
+        localStorage.setItem("classbridge.sessions.compact", String(compact));
+        localStorage.setItem("classbridge.answers.language", answerLanguage);
+        if (accountId) {
+          localStorage.setItem(`classbridge.creation.remember:${accountId}`, String(remember));
+          if (!remember) localStorage.removeItem(`classbridge.creation.v1:${accountId}`);
+        }
+      } catch { /* Local display preferences are optional. */ }
       setSavedTargets(sessionTargetLanguages(draft));
       setMessage("saved");
     } catch (e) {
@@ -75,8 +113,9 @@ export function Settings({
           </Button>
         </div>
         <nav className="settings-navigation" aria-label={t("settings.groups")}>
-          {[["appearance", t("settings.appearance")], ["language", t("settings.termsNav")], ["microphone", t("settings.microphone")],
-            ["privacy", t("settings.privacy")], ["services", t("settings.servicesNav")], ["asr", t("settings.asrNav")]].map(([id, label]) => (
+          {[["appearance", t("workspace.general")], ["asr", t("settings.asrNav")], ["language", t("workspace.recognition")],
+            ["translation", t("workspace.language")], ["subtitles", t("workspace.subtitles")], ["knowledge", t("workspace.knowledge")],
+            ["microphone", t("settings.microphone")], ["privacy", t("settings.privacy")], ["services", t("workspace.diagnostics")]].map(([id, label]) => (
             <button key={id} onClick={() => {
               const section = document.getElementById(`settings-${id}`);
               section?.focus({preventScroll: true});
@@ -132,6 +171,18 @@ export function Settings({
               </button>
             </div>
           </div>
+          <label className="settings-row">{t("workspace.compact")}
+            <input type="checkbox" checked={compact} onChange={e => setCompact(e.target.checked)}/>
+          </label>
+          {toggleCollapsed && <label className="settings-row">{t("navigation.collapse")}
+            <input type="checkbox" checked={collapsed} onChange={toggleCollapsed}/>
+          </label>}
+          {accountId && <label className="settings-row">{t("workspace.remember")}
+            <input type="checkbox" checked={remember} onChange={e => setRemember(e.target.checked)}/>
+          </label>}
+        </Card>
+        <Card id="settings-subtitles" tabIndex={-1} className="settings-card">
+          <h2>{t("workspace.subtitles")}</h2>
           <div className="settings-row">
             <div>
               <strong>{t("settings.size")}</strong>
@@ -172,6 +223,26 @@ export function Settings({
               }
             />
           </label>
+          <label className="settings-row">{t("subtitles.layout")}
+            <select value={visual.layout} onChange={e => setVisual({ ...visual, layout: e.target.value as SubtitleLayout })}>
+              {subtitleLayouts.map(layout => <option key={layout} value={layout}>{t(`subtitles.${layout}`)}</option>)}
+            </select>
+          </label>
+          {(["time", "follow", "sync"] as const).map(key => <label className="settings-row" key={key}>{t(`subtitles.${key}`)}
+            <input type="checkbox" checked={visual[key]} onChange={e => setVisual({ ...visual, [key]: e.target.checked })}/>
+          </label>)}
+          <details className="settings-visible-languages"><summary>{t("subtitles.visibility")}</summary>
+            {Object.entries(translationLanguages).map(([code, item]) => <label key={code}>
+              <input type="checkbox" checked={!visual.hidden.includes(code as TargetLanguage)} onChange={e =>
+                setVisual({ ...visual, hidden: e.target.checked
+                  ? visual.hidden.filter(item => item !== code) : [...visual.hidden, code as TargetLanguage] })}/>
+              {item.label}
+            </label>)}
+          </details>
+          <button type="button" className="secondary" onClick={() => {
+            setVisual(initialDisplayDefaults);
+            setDraft({ ...draft, show_original: true, subtitle_size: 24 });
+          }}>{t("workspace.defaults")}</button>
         </Card>
         <Card id="settings-language" tabIndex={-1} className="settings-card">
           <div className="settings-title">
@@ -213,29 +284,6 @@ export function Settings({
                 </option>
               ))}
             </select>
-          </label>
-          {preferences.multilingual_subtitles_enabled ? <div className="settings-row">
-            <div><strong>{t("settings.target")}</strong><small>{t("settings.targetHint")}</small></div>
-            <TranslationTargetPicker value={sessionTargetLanguages(draft)} disabled={busy}
-              change={target_languages => setDraft({ ...draft, target_languages })}/>
-          </div> : <label className="settings-row">
-            <div><strong>{t("settings.target")}</strong><small>{t("settings.targetHint")}</small></div>
-            <select aria-label={t("settings.target")} value={draft.target_language || "zh-CN"} onChange={e=>setDraft({...draft,target_language:e.target.value as TargetLanguage,target_languages:undefined})}>
-              {Object.entries(translationLanguages).map(([code, item])=><option key={code} value={code}>{language === "zh-CN" ? item.label : new Intl.DisplayNames([language], { type: "language" }).of(code) || item.label}</option>)}
-            </select>
-          </label>}
-          <label className="terms-label">
-            {t("settings.termTitle")}
-            <small>
-              {t("settings.termHelp")}
-            </small>
-            <Textarea
-              rows={6}
-              maxLength={12000}
-              value={terms}
-              onChange={(e) => setTerms(e.target.value)}
-              placeholder={"작업기억 = 工作记忆\n인지부하 = 认知负荷"}
-            />
           </label>
           {preferences.asr_terms_status && (
             <div className="info-box" role="status">
@@ -297,6 +345,43 @@ export function Settings({
               {Array.from(draft.asr_context || "").length} / 400 ·
               {t("settings.exampleHint")}
             </small>
+          </label>
+        </Card>
+        <Card id="settings-translation" tabIndex={-1} className="settings-card">
+          <h2>{t("workspace.language")}</h2>
+          {preferences.multilingual_subtitles_enabled ? <div className="settings-row">
+            <div><strong>{t("settings.target")}</strong><small>{t("settings.targetHint")}</small></div>
+            <TranslationTargetPicker value={sessionTargetLanguages(draft)} disabled={busy}
+              change={target_languages => setDraft({ ...draft, target_languages })}/>
+          </div> : <label className="settings-row">
+            <div><strong>{t("settings.target")}</strong><small>{t("settings.targetHint")}</small></div>
+            <select aria-label={t("settings.target")} value={draft.target_language || "zh-CN"} onChange={e=>setDraft({...draft,target_language:e.target.value as TargetLanguage,target_languages:undefined})}>
+              {Object.entries(translationLanguages).map(([code, item])=><option key={code} value={code}>{language === "zh-CN" ? item.label : new Intl.DisplayNames([language], { type: "language" }).of(code) || item.label}</option>)}
+            </select>
+          </label>}
+          <label className="terms-label">
+            {t("settings.termTitle")}
+            <small>
+              {t("settings.termHelp")}
+            </small>
+            <Textarea
+              rows={6}
+              maxLength={12000}
+              value={terms}
+              onChange={(e) => setTerms(e.target.value)}
+              placeholder={"작업기억 = 工作记忆\n인지부하 = 认知负荷"}
+            />
+          </label>
+        </Card>
+        <Card id="settings-knowledge" tabIndex={-1} className="settings-card">
+          <h2>{t("workspace.knowledge")}</h2>
+          <label className="settings-row">{t("workspace.answerLanguage")}
+            <select value={answerLanguage} onChange={e => setAnswerLanguage(e.target.value)}>
+              <option value="auto">{t("subtitles.auto")}</option>
+              {(["zh-CN", "en", "ko"] as const).map(code => <option key={code} value={code}>
+                {new Intl.DisplayNames(language, { type: "language" }).of(code)}
+              </option>)}
+            </select>
           </label>
         </Card>
         <Card id="settings-microphone" tabIndex={-1} className="settings-card">
@@ -397,10 +482,23 @@ export function Settings({
               <Monitor size={21} />
             </span>
             <div>
-              <h2>{t("settings.services")}</h2>
+              <h2>{t("workspace.diagnostics")}</h2>
               <p>{t("settings.servicesHint")}</p>
             </div>
           </div>
+          <div className="settings-row">
+            <div><strong>{t("workspace.api")}</strong><small>{t(health === "failed" ? "workspace.unavailable" : health ? "workspace.available" : "workspace.statusUnknown")}</small>
+              {health && health !== "failed" && <small>{health.version} · {health.task_mode} · {t("workspace.currentDb")}</small>}
+            </div>
+            <button type="button" className="text-button" onClick={() => probe()}>{t("workspace.refresh")}</button>
+          </div>
+          <div className="settings-row">
+            <div><strong>{t("workspace.lastDiagnostic")}</strong>
+              <small>{lastDiagnostic?.diagnostics ? t("workspace.savedDiagnostic") : t("workspace.statusUnknown")}</small>
+            </div>
+          </div>
+          {lastDiagnostic?.diagnostics && <CaptureDiagnostics health={lastDiagnostic.diagnostics}
+            observedAt={null} browserBufferMs={null}/>}
           <div className="model-status">
             <span className={`badge ${draft.api_key_configured && !draft.aliyun_services_error ? "green" : "amber"}`}>
               {draft.api_key_configured && !draft.aliyun_services_error ? (

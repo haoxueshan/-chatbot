@@ -308,3 +308,6 @@
 .asr-profile-form fieldset { border: 0; padding: 0; display: grid; gap: 12px; min-width: 0; }
 .asr-profile-form label:not(.checkbox-label) { display: grid; gap: 6px; }
 .asr-profile-form select, .asr-profile-form textarea { width: 100%; min-width: 0; }
+.settings-visible-languages { padding-block: 8px; }
+.settings-visible-languages label { margin: 6px 10px 6px 0; display: inline-flex; align-items: center; gap: 4px; }
+.settings-visible-languages summary { cursor: pointer; }

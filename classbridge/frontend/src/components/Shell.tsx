@@ -35,6 +35,8 @@ import { useDisclosurePreference } from "../lib/useDisclosurePreference";
 export interface SidebarProps {
   page: Page;
   sessions: Session[];
+  pinnedSessions?: Session[];
+  allSessions?: () => void;
   folderNavigation?: FolderNavigationProps;
   activeId?: string;
   navigate: (page: Page) => void;
@@ -47,6 +49,8 @@ export interface SidebarProps {
 export function Sidebar({
   page,
   sessions,
+  pinnedSessions = [],
+  allSessions,
   activeId,
   folderNavigation,
   navigate,
@@ -59,10 +63,36 @@ export function Sidebar({
   const { t, language } = useI18n();
   const [recentExpanded, toggleRecent] = useDisclosurePreference("recent");
   const recentId = useId();
+  const pinnedId = useId();
+  const [pinsExpanded, togglePins] = useDisclosurePreference("pinned");
   const go = (action: () => void) => {
     action();
     close?.();
   };
+  const links = (items: Session[]) => items.map(s => (
+          <button
+            key={s.id}
+            disabled={disabled && s.id !== activeId}
+            title={s.title}
+            aria-current={
+              s.id === activeId && page === "session" ? "page" : undefined
+            }
+            onClick={() => go(() => select(s))}
+            className={cn(
+              "recent-item",
+              s.id === activeId && page === "session" && "selected",
+            )}
+          >
+            <FileText size={16} />
+            <span>
+              {s.title}
+              <small>
+                {formatDate(language, s.created_at)}
+                {s.mode === "demo" ? t("sessions.demoSuffix") : ""}
+              </small>
+            </span>
+          </button>
+  ));
   return (
     <aside
       className={cn("sidebar", collapsed && "sidebar-collapsed")}
@@ -124,41 +154,28 @@ export function Sidebar({
             {page === id && <ChevronRight size={15} />}
           </button>
         ))}
+        {allSessions && <button className="nav-item" title={t("workspace.all")} aria-label={t("workspace.all")}
+          disabled={disabled} onClick={() => go(allSessions)}><FileText size={18}/><span>{t("workspace.all")}</span></button>}
       </nav>
       <div className="sidebar-scroll">
       {folderNavigation && !collapsed && <FolderNavigation {...folderNavigation} variant="sidebar"
         select={id => go(() => folderNavigation.select(id))}
         manage={() => go(folderNavigation.manage)} />}
+      {!collapsed && pinnedSessions.length > 0 && <>
+        <button type="button" className="sidebar-label sidebar-recent-toggle"
+          aria-expanded={pinsExpanded} aria-controls={pinnedId} onClick={togglePins}>
+          {pinsExpanded ? <ChevronDown size={14}/> : <ChevronRight size={14}/>}
+          {t("workspace.pinned")}
+        </button>
+        <div id={pinnedId} className="recent-nav" hidden={!pinsExpanded}>{links(pinnedSessions)}</div>
+      </>}
       {!collapsed && <button type="button" className="sidebar-label sidebar-recent-toggle"
         aria-expanded={recentExpanded} aria-controls={recentId} onClick={toggleRecent}>
         {recentExpanded ? <ChevronDown size={14} aria-hidden="true"/> : <ChevronRight size={14} aria-hidden="true"/>}
-        {t("sessions.recent")}<span>{formatNumber(language, sessions.length)}</span>
+        {t("workspace.recent")}<span>{formatNumber(language, sessions.length)}</span>
       </button>}
       <div id={recentId} className="recent-nav" hidden={!recentExpanded && !collapsed}>
-        {sessions.slice(0, 10).map((s) => (
-          <button
-            key={s.id}
-            disabled={disabled && s.id !== activeId}
-            title={s.title}
-            aria-current={
-              s.id === activeId && page === "session" ? "page" : undefined
-            }
-            onClick={() => go(() => select(s))}
-            className={cn(
-              "recent-item",
-              s.id === activeId && page === "session" && "selected",
-            )}
-          >
-            <FileText size={16} />
-            <span>
-              {s.title}
-              <small>
-                {formatDate(language, s.created_at)}
-                {s.mode === "demo" ? t("sessions.demoSuffix") : ""}
-              </small>
-            </span>
-          </button>
-        ))}
+        {links(sessions.slice(0, 8))}
         {!sessions.length && <p className="muted tiny">{t("sessions.empty")}</p>}
       </div>
       </div>
@@ -264,8 +281,6 @@ export function Titlebar({
           )}
         </Button>
         <div className="breadcrumb">
-          <span>{t("navigation.private")}</span>
-          <ChevronRight size={14} />
           <strong title={title}>{title}</strong>
         </div>
       </div>

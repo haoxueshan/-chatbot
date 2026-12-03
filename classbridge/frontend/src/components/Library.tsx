@@ -17,7 +17,7 @@ import { request } from "../lib/api";
 import { Dialog } from "./ui/dialog";
 import type { Document, Mode } from "../lib/types";
 import { useI18n } from "../i18n/I18nProvider";
-import { formatNumber } from "../i18n";
+import { formatDate, formatNumber } from "../i18n";
 export function Library({
   notify,
   sessionId,
@@ -34,21 +34,52 @@ export function Library({
     [mode, setMode] = useState<Mode>(defaultMode),
     [selected, setSelected] = useState<Document | null>(null),
     [query, setQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState("");
+  const [typeFilter, setTypeFilter] = useState("");
+  const [failure, setFailure] = useState(false);
+  const [view, setView] = useState(() => {
+    try { return localStorage.getItem("classbridge.library.view") === "list" ? "list" : "grid"; }
+    catch { return "grid"; }
+  });
+  const statusLabels = {
+    ready: t("library.ready"), ready_keyword: t("library.keywordReady"), pending: t("library.pending"),
+    parsing: t("library.parsing"), failed: t("library.failed"),
+  };
+  const visible = documents.filter(doc => {
+    const name = (doc.name || doc.filename || "").toLowerCase();
+    return name.includes(query.trim().toLowerCase()) && (!statusFilter || doc.status === statusFilter)
+      && (!typeFilter || name.endsWith("." + typeFilter));
+  });
   const input = useRef<HTMLInputElement>(null);
-  const reload = () =>
-    request<Document[]>(
-      `/documents${sessionId ? `?session_id=${sessionId}` : ""}`,
-    )
-      .then(setDocuments)
-      .catch((e) => notify(e.message))
-      .finally(() => setLoading(false));
+  const loadRequest = useRef<AbortController>();
+  const reload = (force = false) => {
+    if (loadRequest.current && !force) return Promise.resolve();
+    loadRequest.current?.abort();
+    const controller = new AbortController();
+    loadRequest.current = controller;
+    return request<Document[]>(`/documents${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ""}`,
+      { signal: controller.signal }).then(rows => {
+      if (!controller.signal.aborted) { setDocuments(rows); setFailure(false); }
+    }).catch(() => {
+      if (!controller.signal.aborted) setFailure(true);
+    }).finally(() => {
+      if (loadRequest.current === controller) loadRequest.current = undefined;
+      if (!controller.signal.aborted) setLoading(false);
+    });
+  };
   useEffect(() => {
     void reload();
-    const timer = setInterval(() => {
-      void reload();
-    }, 5000);
+    return () => { loadRequest.current?.abort(); loadRequest.current = undefined; };
+  }, [sessionId]);
+  const processing = documents.some(doc => doc.status === "pending" || doc.status === "parsing");
+  useEffect(() => {
+    if (!processing) return;
+    const timer = setInterval(() => { if (!document.hidden) void reload(); }, 5000);
     return () => clearInterval(timer);
-  }, []);
+  }, [processing, sessionId]);
+  useEffect(() => {
+    try { localStorage.setItem("classbridge.library.view", view); } catch { /* optional storage */ }
+  }, [view]);
   const upload = async (file?: File) => {
     if (!file) return;
     if (!/\.(pdf|pptx|docx)$/i.test(file.name)) {
@@ -67,7 +98,7 @@ export function Library({
       if (sessionId) data.append("session_id", sessionId);
       await request("/documents", { method: "POST", body: data });
       notify(t("library.uploaded"));
-      await reload();
+      await reload(true);
     } catch (e) {
       notify(t("common.error"));
     } finally {
@@ -132,7 +163,7 @@ export function Library({
         </section>
         <div className="section-heading">
           <h2>
-            {t("library.all")} <span className="count-pill">{formatNumber(language, documents.length)}</span>
+            {t("library.all")} <span className="count-pill">{formatNumber(language, visible.length)}</span>
           </h2>
           <label className="search-field">
             <Search size={16} />
@@ -144,19 +175,28 @@ export function Library({
             />
           </label>
         </div>
+        <div className="library-filters">
+          <label>{t("home.status")}<select value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
+            <option value="">{t("workspace.any")}</option>
+            {Object.entries(statusLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select></label>
+          <label>{t("workspace.filter")}<select value={typeFilter} onChange={e => setTypeFilter(e.target.value)}>
+            <option value="">{t("workspace.any")}</option>
+            {["pdf", "pptx", "docx"].map(value => <option key={value} value={value}>{value.toUpperCase()}</option>)}
+          </select></label>
+          <button type="button" className="text-button" aria-pressed={view === "list"} onClick={() => setView("list")}>{t("workspace.list")}</button>
+          <button type="button" className="text-button" aria-pressed={view === "grid"} onClick={() => setView("grid")}>{t("workspace.grid")}</button>
+        </div>
+        {failure && <p role="alert">{t("chat.documentsFailed")} <button type="button" className="text-button"
+          onClick={() => void reload()}>{t("chat.retry")}</button></p>}
         {loading ? (
           <div className="loading">
             <LoaderCircle className="spin" />
             {t("library.loading")}
           </div>
-        ) : documents.length ? (
-          <div className="document-grid">
-            {documents
-              .filter((d) =>
-                (d.name || d.filename || "")
-                  .toLowerCase()
-                  .includes(query.toLowerCase()),
-              )
+        ) : visible.length ? (
+          <div className={`document-grid${view === "list" ? " document-list" : ""}`}>
+            {visible
               .map((d) => (
                 <Card className="document-card" key={d.id}>
                   <div>
@@ -181,7 +221,7 @@ export function Library({
                             await request(`/documents/${d.id}`, {
                               method: "DELETE",
                             });
-                            await reload();
+                            await reload(true);
                           } catch (e) {
                             notify(t("common.error"));
                           }
@@ -197,6 +237,9 @@ export function Library({
                       ? t("library.pages", { count: d.page_count })
                       : t("library.paragraphIndex")}{" "}
                     · v{d.version || 1}
+                    {d.size_bytes !== undefined && ` · ${new Intl.NumberFormat(language, { style: "unit",
+                      unit: "kilobyte", maximumFractionDigits: 1 }).format(d.size_bytes / 1024)}`}
+                    {d.created_at && ` · ${formatDate(language, d.created_at)}`}
                   </p>
                   <span
                     className={`badge ${d.status === "failed" ? "red" : ["ready", "ready_keyword"].includes(d.status) ? "green" : "blue"}`}
@@ -235,7 +278,7 @@ export function Library({
         ) : (
           <div className="empty-state compact">
             <BookOpen size={26} />
-            <p>{t("library.empty")}</p>
+            {!failure && <p>{t(documents.length ? "home.noMatches" : "library.empty")}</p>}
           </div>
         )}
         <div className="info-box">

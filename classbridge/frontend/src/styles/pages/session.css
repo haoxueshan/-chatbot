@@ -1558,3 +1558,18 @@ details[open] > summary > .disclosure-chevron { transform: rotate(180deg); }
   .subtitle-pane .subtitle-segment { padding-block: 4px; }
   .subtitle-pane .source-text, .subtitle-pane .translation-text { line-height: 1.35; }
 }
+.subtitle-workspace[data-preset="projection"] .subtitle-toolbar > :is(h2, .subtitle-copy-options) { display: none; }
+.subtitle-workspace[data-preset="projection"] .subtitle-pane-header > span { display: none; }
+.subtitle-preset-options .subtitle-view-menu { min-width: min(220px, 80vw); }
+.subtitle-preset-options button[aria-pressed="true"] { color: var(--cb-accent); }
+@media (pointer: coarse) {
+  .subtitle-pane-header button { min-height: 36px; min-width: 36px; }
+  .subtitle-divider { width: 14px; inset-inline-end: -7px; }
+}
+.stage-expand { display: flex; flex-wrap: wrap; gap: 7px; justify-content: flex-end; }
+.stage-heading > small { color: var(--cb-muted); font-variant-numeric: tabular-nums; }
+.chat-focus-mode .chat-turn { max-width: 72ch; margin-inline: auto; }
+.chat-focus-mode .chat-compose > div { width: min(100%, 72ch); margin-inline: auto; }
+@media (pointer: coarse) {
+  .chat-scope select, .chat-compose .send-button, .chat-empty > button { min-height: 44px; }
+}

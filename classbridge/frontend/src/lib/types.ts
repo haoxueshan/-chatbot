@@ -131,6 +131,7 @@ export interface Session {
   audio_status?: string;
   audio_assets?: unknown[];
   event_seq?: number;
+  cleared_seq?: number | null;
   speaker_names?: Record<string, string>;
   tasks?: { id: string; kind: string; status: string; error?: string }[];
   gaps?: BridgeEvent[];
@@ -183,6 +184,7 @@ export interface Document {
   index_mode?: Mode;
   error?: string;
   page_count?: number;
+  size_bytes?: number;
   created_at?: string;
   version?: number;
   chunks?: {

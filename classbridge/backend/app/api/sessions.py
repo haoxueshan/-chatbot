@@ -1,12 +1,13 @@
 from io import BytesIO
 from html import escape
 from datetime import datetime, timezone
+import unicodedata
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from app.schemas.sessions import CreateSession, ExportRequest, SessionTargets
 from typing import Literal
-from pydantic import BaseModel, Field
-from sqlalchemy import or_
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session as DBSession
 from app.api.auth import current_user
 from app.config import settings
@@ -18,6 +19,7 @@ from app.services.retired_tasks import RETIRED_TASK_KIND
 from app.schemas.stages import stage_text
 from app.services.translation_languages import default_target_codes, legacy_target, requested_target_codes, SupportedTargetLanguage, LANGUAGES
 from app.services.session_folders import FolderSelection, lock_owner, owned_folder
+from app.services.session_workspace import list_workspace, navigation, pinned_ids
 
 router = APIRouter(prefix='/api/sessions', tags=['Sessions'])
 
@@ -36,7 +38,7 @@ def stage_dict(row,current_versions=None):
             'superseded':current_versions is not None and any(current_versions.get(s.get('sentence_id'))!=s.get('source_revision') for s in row.sources)}
 
 
-def session_dict(db, row, detail=False):
+def session_dict(db, row, detail=False, *, status_only=False):
     audio = db.query(AudioAsset).filter_by(session_id=row.id).all()
     result = {'id':row.id,'folder_id':row.folder_id,'title':row.title,'kind':row.kind,'mode':row.mode,'status':row.status,
       'target_language':legacy_target(row.target_languages), 'target_languages':row.target_languages,
@@ -56,12 +58,31 @@ def session_dict(db, row, detail=False):
         result['capture_diagnostic_history']=list(history.values())[:10]
         owner=db.get(User,row.user_id)
         result['speaker_names']=(owner.settings or {}).get('speaker_maps',{}).get(row.id,{}) if owner else {}
-        current_segments=latest_segments(db,row.id)
-        current_versions={s.sentence_id:s.source_revision for s in current_segments}
-        result['segments'] = serialize_segments(db,row,current_segments)
-        result['unconfirmed_segments'] = unconfirmed_segments(db,row.id)
-        result['stages'] = [stage_dict(s,current_versions) for s in db.query(Stage).filter_by(session_id=row.id).order_by(Stage.created_at).all()]
-        result['gaps'] = [e.payload for e in db.query(Event).filter_by(session_id=row.id,type='capture.gap').order_by(Event.event_seq).all()]
+        stages = db.query(Stage).filter_by(session_id=row.id).order_by(Stage.created_at).all()
+        if status_only:
+            cited = list({source['sentence_id'] for stage in stages for source in stage.sources if source.get('sentence_id')})
+            current_versions = {}
+            latest = func.max(SegmentRevision.source_revision).over(partition_by=SegmentRevision.sentence_id)
+            # Only read versions for citations that can affect a stage's status.
+            for index in range(0, len(cited), 500):
+                revisions = db.query(SegmentRevision.sentence_id, SegmentRevision.source_revision,
+                                     SegmentRevision.status, latest.label('latest')).filter(
+                    SegmentRevision.session_id == row.id,
+                    SegmentRevision.sentence_id.in_(cited[index:index + 500]),
+                ).subquery()
+                current_versions.update(db.query(revisions.c.sentence_id, revisions.c.source_revision).filter(
+                    revisions.c.source_revision == revisions.c.latest, revisions.c.status == 'final',
+                ).all())
+        else:
+            current_segments=latest_segments(db,row.id)
+            current_versions={s.sentence_id:s.source_revision for s in current_segments}
+            result['segments'] = serialize_segments(db,row,current_segments)
+            result['unconfirmed_segments'] = unconfirmed_segments(db,row.id)
+            result['cleared_seq'] = db.query(func.max(Event.event_seq)).filter(
+                Event.session_id == row.id, Event.type == 'session.state', Event.payload['cleared'].as_boolean().is_(True),
+            ).scalar()
+            result['gaps'] = [e.payload for e in db.query(Event).filter_by(session_id=row.id,type='capture.gap').order_by(Event.event_seq).all()]
+        result['stages'] = [stage_dict(s,current_versions) for s in stages]
         result['asr_streams']=[{'stream_id':s.id,'offset_ms':s.offset_ms,'snapshot':s.asr_snapshot} for s in db.query(RecognitionStream).filter_by(session_id=row.id).order_by(RecognitionStream.created_at)]
         result['tasks'] = [{'id':t.id,'kind':t.kind,'status':t.status,'error':t.error} for t in db.query(ProcessingTask).filter_by(session_id=row.id).filter(ProcessingTask.kind!=RETIRED_TASK_KIND).order_by(ProcessingTask.created_at.desc()).limit(30)]
         result['audio'] = [{'id':a.id,'offset_ms':a.offset_ms,'duration_ms':a.duration_ms,'status':a.status,'expires_at':a.expires_at.isoformat(),'gaps':a.gaps} for a in audio]
@@ -70,7 +91,18 @@ def session_dict(db, row, detail=False):
 
 @router.get('')
 def list_sessions(q: str = Query('',max_length=250), user: User = Depends(current_user), db: DBSession=Depends(get_db),
-                  folder_id: str | None = Query(None, max_length=36), unfiled: bool = False):
+                  folder_id: str | None = Query(None, max_length=36), unfiled: bool = False,
+                  view: Literal['legacy','workspace','navigation'] = 'legacy',
+                  kind: Literal['classroom','meeting','interview'] | None = None,
+                  mode: Literal['real','demo'] | None = None,
+                  status: Literal['idle','preparing','recording','processing','stopped','completed','failed'] | None = None,
+                  language: SupportedTargetLanguage | Literal['none'] | None = None,
+                  audio: Literal['available','not_saved','recording'] | None = None,
+                  created_from: datetime | None = None, created_before: datetime | None = None,
+                  sort: Literal['newest','oldest','longest','shortest','title_asc','title_desc'] = 'newest',
+                  limit: int = Query(40, ge=1, le=100), offset: int = Query(0, ge=0)):
+    if view == 'navigation':
+        return navigation(db, user)
     query = db.query(Session).filter_by(user_id=user.id)
     if folder_id is not None and unfiled:
         raise HTTPException(422, detail='不能同时指定文件夹和未分类')
@@ -79,11 +111,47 @@ def list_sessions(q: str = Query('',max_length=250), user: User = Depends(curren
         query = query.filter(Session.folder_id == folder_id)
     elif unfiled:
         query = query.filter(Session.folder_id.is_(None))
+    if view == 'workspace':
+        return list_workspace(db, user, term=q.strip(), folder_id=folder_id, unfiled=unfiled,
+                              kind=kind, mode=mode, status=status, language=language, audio=audio,
+                              created_from=created_from, created_before=created_before, sort=sort,
+                              limit=limit, offset=offset)
     if q:
         ids = db.query(SegmentRevision.session_id).join(Session,Session.id==SegmentRevision.session_id).filter(Session.user_id==user.id,SegmentRevision.text.contains(q,autoescape=True))
         translated = db.query(SegmentRevision.session_id).join(Translation,Translation.segment_id==SegmentRevision.id).join(Session,Session.id==SegmentRevision.session_id).filter(Session.user_id==user.id,Translation.text.contains(q,autoescape=True))
         query = query.filter(or_(Session.title.contains(q,autoescape=True),Session.id.in_(ids),Session.id.in_(translated)))
     return [session_dict(db,s) for s in query.order_by(Session.created_at.desc()).limit(500)]
+
+
+class SessionManagement(BaseModel):
+    model_config = {'extra': 'forbid'}
+    title: str | None = None
+    pinned: bool | None = None
+
+    @field_validator('title')
+    @classmethod
+    def validate_title(cls, value):
+        if value is None or not 1 <= len(value.strip()) <= 250 or any(
+            unicodedata.category(char) == 'Cc' for char in value
+        ):
+            raise ValueError('会话名称须包含 1 到 250 个字符，且不能包含控制字符')
+        return value.strip()
+
+
+@router.patch('/{session_id}')
+def update_session(session_id: str, body: SessionManagement, user: User = Depends(current_user),
+                   db: DBSession = Depends(get_db)):
+    lock_owner(db, user.id)
+    row = owned_session(db, session_id, user.id)
+    if body.title is not None:
+        prevent_active(row)
+        row.title = body.title
+    if body.pinned is not None:
+        db.refresh(user)
+        ids = [item for item in pinned_ids(user) if item != row.id]
+        user.settings = {**user.settings, 'workspace_pins': [row.id, *ids] if body.pinned else ids}
+    db.commit()
+    return {'id': row.id, 'title': row.title, 'pinned': row.id in pinned_ids(user)}
 
 
 @router.post('',status_code=201)
@@ -131,6 +199,14 @@ def get_session(session_id:str,user:User=Depends(current_user),db:DBSession=Depe
     row = owned_session(db,session_id,user.id)
     require_subtitle_protocol(row.target_languages, subtitle_protocol, writing=False)
     return session_dict(db,row,True)
+
+
+@router.get('/{session_id}/status')
+def get_session_status(session_id: str, user: User = Depends(current_user), db: DBSession = Depends(get_db),
+                       subtitle_protocol: int = Query(1, ge=1, le=2)):
+    row = owned_session(db, session_id, user.id)
+    require_subtitle_protocol(row.target_languages, subtitle_protocol, writing=False)
+    return session_dict(db, row, True, status_only=True)
 
 
 def require_subtitle_protocol(languages, protocol, *, writing=True):
@@ -218,7 +294,11 @@ def clear_segments(session_id:str,user:User=Depends(current_user),db:DBSession=D
 
 @router.delete('/{session_id}')
 def delete_session(session_id:str,user:User=Depends(current_user),db:DBSession=Depends(get_db)):
+    lock_owner(db, user.id)
     row=owned_session(db,session_id,user.id);prevent_active(row)
+    db.refresh(user)
+    if row.id in pinned_ids(user):
+        user.settings = {**user.settings, 'workspace_pins': [item for item in pinned_ids(user) if item != row.id]}
     from app.services.storage import get_storage
     store=get_storage()
     for task in db.query(ProcessingTask).filter_by(session_id=row.id,kind='export'):
@@ -264,9 +344,11 @@ def versions(session_id:str,sentence_id:str,user:User=Depends(current_user),db:D
 
 @router.patch('/{session_id}/speakers')
 def map_speaker(session_id:str,body:dict,user:User=Depends(current_user),db:DBSession=Depends(get_db)):
+    lock_owner(db, user.id)
     row=owned_session(db,session_id,user.id);prevent_active(row)
     mapping=body.get('mapping',{})
     if not isinstance(mapping,dict) or len(mapping)>100: raise HTTPException(422,'无效说话人映射')
+    db.refresh(user)
     prefs=dict(user.settings or {});speakers=dict(prefs.get('speaker_maps',{}));speakers[session_id]={str(k)[:100]:str(v)[:100] for k,v in mapping.items()};prefs['speaker_maps']=speakers;user.settings=prefs
     db.commit();return {'mapping':speakers[session_id]}
 

@@ -235,3 +235,8 @@
     font-size: 12px;
   }
 }
+.library-filters, .stage-expand { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-block: 8px; }
+.library-filters label { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; min-width: 0; }
+.library-filters select { max-width: 100%; min-width: 0; }
+.document-grid.document-list { grid-template-columns: minmax(0, 1fr); }
+.document-list .document-card { gap: 8px; }

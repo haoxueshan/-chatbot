@@ -80,6 +80,10 @@ def read_settings(user: User = Depends(current_user), db: DBSession = Depends(ge
 
 @router.patch('')
 def update_settings(body: Preferences, user: User = Depends(current_user), db: DBSession = Depends(get_db)):
+    from app.services.session_folders import lock_owner
+
+    lock_owner(db, user.id)
+    db.refresh(user)
     # Old clients may still submit the removed key: Pydantic ignores it, and a
     # normal save drops only that retired value, preserving speaker maps etc.
     changed = body.model_dump(exclude_unset=True)

@@ -10,7 +10,8 @@ import { captureLifecycle } from "./captureLifecycle";
 import type { ASRLanguageMode } from "./asrLanguages";
 import { browserAudioLimits, type AudioRuntime } from "./audioRuntime";
 
-export function useLive(session: Session, onSaved: () => void, audioOptions: AudioInputOptions = {}, runtime?: AudioRuntime) {
+export function useLive(session: Session, onSaved: () => void, audioOptions: AudioInputOptions = {}, runtime?: AudioRuntime,
+                        onRecovery?: () => void) {
   const audioLimits=useRef(browserAudioLimits(runtime));
   const browserMetrics=useRef({captured_pcm_bytes:0,rejected_pcm_bytes:0,buffered_audio_ms_estimated:0});
   const [browserBufferMs,setBrowserBufferMs]=useState(0);
@@ -61,6 +62,8 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
     audio = useRef<AudioCapture | null>(null),
     activeRef = useRef(false),
     sequence = useRef(session.event_seq || 0),
+    missingThrough = useRef(0),
+    clearSequence = useRef(session.cleared_seq ?? 0),
     generation = useRef(0),
     startSent = useRef(false),
     requestSequence = useRef(0),
@@ -70,9 +73,11 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
     started = useRef(0),
     total = useRef(session.captured_ms ?? session.duration_ms ?? 0),
     saved = useRef(onSaved),
+    recover = useRef(onRecovery),
     wake = useRef<{ release: () => Promise<void> } | null>(null),
     lastGap = useRef<string | null>(null);
   saved.current = onSaved;
+  recover.current = onRecovery;
   const stop = useCallback((reason?: string) => {
     generation.current++;
     flushGeneration.current = null;
@@ -148,6 +153,8 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
       total.current = session.captured_ms ?? session.duration_ms;
       setElapsed(total.current);
     }
+  }, [session.captured_ms, session.duration_ms]);
+  useEffect(() => {
     const snapshot = [...(session.unconfirmed_segments || []), ...(session.segments || [])];
     for (let index = snapshot.length - 1; index >= 0; index--) {
       const current = snapshot[index].latency;
@@ -158,12 +165,28 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
     }
     setTranscript(previous => {
       const observed = session.event_seq ?? 0;
-      const next = observed >= previous.controlSeq
-        ? withTargetLanguages(previous, sessionTargetLanguages(session)) : previous;
+      const cleared = session.cleared_seq ?? 0;
+      let next = cleared > previous.clearedSeq ? applyEvent(previous, {
+        type: "session.state", event_id: `snapshot-clear:${cleared}`, event_seq: cleared,
+        session_id: session.id, cleared: true,
+      }) : previous;
+      if (observed >= next.controlSeq) next = withTargetLanguages(next, sessionTargetLanguages(session));
       return mergeTranscriptSnapshot(next, snapshot, observed);
     });
-  }, [session.captured_ms, session.duration_ms, session.segments, session.unconfirmed_segments, session.event_seq,
+  }, [session.segments, session.unconfirmed_segments, session.event_seq, session.cleared_seq,
       session.target_language, session.target_languages, session.id]);
+  useEffect(() => {
+    const observed = session.event_seq ?? 0;
+    sequence.current = Math.max(sequence.current, observed);
+    clearSequence.current = Math.max(clearSequence.current, session.cleared_seq ?? 0);
+    if (session.gaps) {
+      const floor = clearSequence.current;
+      setGaps(previous => observed < floor ? previous : [
+        ...session.gaps!.filter(event => event.event_seq > floor),
+        ...previous.filter(event => event.event_seq > observed),
+      ]);
+    }
+  }, [session.event_seq, session.gaps, session.cleared_seq]);
   useEffect(() => {
     let connectionNotice = "";
     const transport = connectLive({
@@ -202,7 +225,10 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
           return;
         }
         if (e.session_id && e.session_id !== session.id) return;
-        if (e.type === "connection.pong") return;
+        if (e.type === "connection.pong") {
+          if (missingThrough.current > sequence.current) recover.current?.();
+          return;
+        }
         if (e.type === "capture.health") {
           if (
             !!captureRequest.current &&
@@ -213,7 +239,13 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
             recordHealth(e.diagnostics,e.event_seq);
           return;
         }
-        sequence.current = Math.max(sequence.current, e.event_seq || 0);
+        if (e.event_seq === sequence.current + 1) sequence.current = e.event_seq;
+        else if (e.event_seq > sequence.current + 1) {
+          if (recover.current) {
+            missingThrough.current = Math.max(missingThrough.current, e.event_seq);
+            recover.current();
+          } else sequence.current = e.event_seq;
+        }
         setTranscript((s) => applyEvent(s, e));
         const currentCapture = isCurrentCaptureEvent(
           e,
@@ -234,7 +266,7 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
             if (!e.event_seq) setSettling(false);
           }
         }
-        if (e.type === "capture.gap")
+        if (e.type === "capture.gap" && e.event_seq > clearSequence.current)
           setGaps((items) =>
             items.some((x) => x.event_id === e.event_id)
               ? items
@@ -266,7 +298,8 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
               audio.current?.begin();
             }
           }
-          if (e.cleared) {
+          if (e.cleared && e.event_seq > clearSequence.current) {
+            clearSequence.current = e.event_seq;
             setGaps([]);
             setLatency({});
             total.current = 0;
@@ -311,7 +344,9 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
             setElapsed(e.captured_ms);
           }
           saved.current();
+          if (e.recovered && missingThrough.current > sequence.current) recover.current?.();
         }
+        if (e.type === "processing.failed" && e.task_kind) saved.current();
       },
       onLost: () => {
         setTranscript(s => applyEvent(s, {type:"session.state", session_id:session.id,
@@ -516,6 +551,7 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
     clear: (clearedSeq = sequence.current) => {
       sequence.current = Math.max(sequence.current,clearedSeq);
       setTranscript(s => applyEvent(s,{type:"session.state",event_id:`local-clear:${clearedSeq}`,event_seq:clearedSeq,session_id:session.id,cleared:true}));
+      clearSequence.current = Math.max(clearSequence.current, clearedSeq);
       setGaps([]);
       setLatency({});
       total.current = 0;

@@ -25,20 +25,29 @@ const lesson = { id: 'responsive-fixture', title: '模拟验收 · 韩英课堂�
     status: 'final', mode: 'demo', target_language: 'zh-CN',
   })) };
 const documents = [{ id: 'fixture-document', filename: '模拟资料_인공지능_人工智能课堂讲义_very-long-filename.pdf', status: 'ready', index_status: 'ready', index_mode: 'demo', page_count: 2, version: 1, chunks: [{id:'c1', page:1, text: '模拟讲义内容。'.repeat(100)}] }];
+const folders = [{id: 'fixture-folder', name: '模拟课程', session_count: 1, created_at: lesson.created_at, updated_at: lesson.created_at}];
+const requestLog = [];
 const browser = await chromium.launch({ headless: true });
 const context = await browser.newContext();
 await context.route('**/api/**', async route => {
-  const path = new URL(route.request().url()).pathname;
+  const {pathname: path, searchParams} = new URL(route.request().url());
+  const {segments, unconfirmed_segments, gaps, ...lessonStatus} = lesson;
   if (path.endsWith('/settings') && route.request().method() !== 'GET') Object.assign(preferences,route.request().postDataJSON());
   const data = path.endsWith('/auth/me') ? { id:'fixture-user', username:'模拟验收' }
     : path.endsWith('/settings') ? preferences
-    : path.endsWith('/sessions') ? [lesson]
+    : path.endsWith('/session-folders') ? folders
+    : path.endsWith('/sessions') ? (searchParams.get('view') === 'navigation' ? {pinned: [], recent: [lessonStatus]}
+      : searchParams.get('view') === 'workspace' ? {items: [lessonStatus], captured_ms: lessonStatus.captured_ms, total: 1, real: 0, next_offset: null}
+      : [lessonStatus])
     : path.endsWith('/versions/sentence-18') ? [{text:'原始版本证据仍可追溯',source_revision:1}]
     : path.endsWith(`/sessions/${lesson.id}`) ? lesson
+    : path.endsWith(`/sessions/${lesson.id}/status`) ? lessonStatus
     : path.endsWith('/documents/fixture-document') ? documents[0]
     : path.endsWith('/documents') ? documents
     : path.endsWith('/chat') ? [{question:'模拟：课堂重点是什么？', answer:'模拟回答：原始证据和相关性需要区分。 ' + 'https://example.invalid/'.repeat(12) + '\nمرحبا بكم في المحاضرة. 한국어와 English 混排。', mode:'demo', citations:[]}] : [];
-  await route.fulfill({ status:200, contentType:'application/json', body:JSON.stringify(data) });
+  const body = JSON.stringify(data);
+  requestLog.push({path, query: searchParams.toString(), bytes: Buffer.byteLength(body)});
+  await route.fulfill({ status:200, contentType:'application/json', body });
 });
 await context.addInitScript(() => {
   const NativeSocket = window.WebSocket;
@@ -61,8 +70,68 @@ const page = await context.newPage();
 const errors = [];
 page.on('pageerror', error => errors.push(error.message));
 const origin = process.env.AUDIT_URL || 'http://127.0.0.1:5175';
-const sizes = [[320,568],[360,800],[390,844],[430,932],[844,390],[768,1024],[1024,768],[1180,820],[1280,800],[1440,900],[1920,1080]];
-const names = ['mobile-320-session','mobile-360-session','mobile-390-session-light','mobile-430-session','mobile-landscape-session','ipad-portrait-session','ipad-landscape-session','tablet-session','laptop-session','desktop-session','desktop-wide-session'];
+if (process.env.AUDIT_WORKSPACE === '1') {
+  const requests = {};
+  const measure = async (name, action) => {
+    const from = requestLog.length;
+    await action();
+    requests[name] = requestLog.slice(from);
+  };
+  await page.setViewportSize({width: 1440, height: 900});
+  await measure('home', async () => {
+    await page.goto(`${origin}/#home`);
+    await page.locator('.session-row').first().waitFor();
+    await page.waitForTimeout(350);
+  });
+  await page.screenshot({path:resolve(output, `${phase}-workspace-home.png`)});
+  await measure('folder', async () => {
+    await page.locator('.page-scroll .folder-navigation select').selectOption('fixture-folder');
+    await page.waitForTimeout(500);
+  });
+  await measure('search', async () => {
+    const search = page.locator('.search-field input');
+    for (const value of ['人', '人工', '人工智能']) await search.fill(value);
+    await page.waitForTimeout(600);
+  });
+  await measure('open', async () => {
+    await page.locator('.session-row').first().click();
+    await page.locator('.subtitle-segment').first().waitFor();
+  });
+  await measure('steady', async () => {
+    await page.evaluate(id => window.auditSockets.at(-1).event({type:'session.state', state:'idle', recovered:true,
+      session_id:id, event_id:'initial-state', event_seq:0}), lesson.id);
+    await page.waitForTimeout(10_600);
+  });
+  if (phase === 'after') {
+    assert.equal(requests.home.filter(item => item.path.endsWith('/settings')).length, 1);
+    assert.equal(requests.folder.filter(item => item.path.endsWith('/sessions')).length, 1);
+    assert.equal(requests.search.filter(item => item.path.endsWith('/sessions')).length, 1);
+    assert.equal(requests.open.filter(item => item.path.endsWith(`/sessions/${lesson.id}`)).length, 1);
+    assert.equal(requests.steady.filter(item => item.path.endsWith(`/sessions/${lesson.id}`)).length, 0);
+    assert.equal(requests.steady.filter(item => item.path.endsWith(`/sessions/${lesson.id}/status`)).length, 3);
+    const workspace = page.locator('.subtitle-workspace');
+    const preset = page.locator('.subtitle-preset-options');
+    const socketCount = await page.evaluate(() => window.auditSockets.length);
+    await preset.locator('summary').click();
+    await preset.getByRole('button', { name: '仅译文', exact: true }).click();
+    await workspace.locator('[data-subtitle-panel="translation:zh-CN"]').waitFor();
+    assert.equal(await workspace.locator('[data-subtitle-panel="source"]').count(), 0);
+    await preset.locator('summary').click();
+    await preset.getByRole('button', { name: '投影', exact: true }).click();
+    await page.waitForFunction(() => Boolean(document.querySelector('.subtitle-workspace')?.dataset.fullscreen));
+    await page.screenshot({path:resolve(output, 'after-preset-projection.png')});
+    await workspace.getByRole('button', { name: '退出全屏', exact: true }).click();
+    await preset.locator('summary').click();
+    await preset.getByRole('button', { name: '仅译文', exact: true }).waitFor();
+    assert.equal(await preset.getByRole('button', { name: '仅译文', exact: true }).getAttribute('aria-pressed'), 'true');
+    await preset.getByRole('button', { name: '恢复布局', exact: true }).click();
+    await workspace.locator('[data-subtitle-panel="source"]').waitFor();
+    assert.equal(await page.evaluate(() => window.auditSockets.length), socketCount);
+  }
+  await writeFile(resolve(output, `workspace-requests-${phase}.json`), JSON.stringify(requests, null, 2));
+}
+const sizes = [[320,568],[360,800],[390,844],[430,932],[844,390],[768,1024],[820,1180],[834,1194],[1024,768],[1180,820],[1194,834],[1280,800],[1366,768],[1440,900],[1920,1080],[2560,1440]];
+const names = ['mobile-320-session','mobile-360-session','mobile-390-session-light','mobile-430-session','mobile-landscape-session','ipad-portrait-session','ipad-820-session','ipad-834-session','ipad-landscape-session','tablet-session','ipad-1194-session','laptop-session','laptop-1366-session','desktop-session','desktop-wide-session','desktop-2560-session'];
 const metrics = [];
 for (let i = 0; i < sizes.length; i++) {
   const [width,height] = sizes[i];
@@ -335,7 +404,7 @@ if (phase === 'after') {
   await page.locator('.subtitle-segment').first().waitFor();
   await page.locator('.subtitle-list').evaluate(el=>{el.scrollTop=0;el.dispatchEvent(new Event('scroll'));});
   await page.getByRole('button',{name:'回到最新',exact:true}).waitFor();
-  await page.evaluate(id=>window.auditSockets.at(-1).event({type:'transcript.final',event_id:'audit-final',event_seq:100,
+  await page.evaluate(id=>window.auditSockets.at(-1).event({type:'transcript.final',event_id:'audit-final',event_seq:1,
     session_id:id,stream_id:'fixture-stream',sentence_id:'new-final',source_revision:1,text:'LongWord'.repeat(40),start_ms:100000,end_ms:101000,mode:'demo'}),lesson.id);
   await page.locator('#sentence-new-final').waitFor({state:'attached'});
   assert.equal(await page.locator('.subtitle-list').evaluate(el=>el.scrollTop),0,'new final cannot steal history position');
@@ -364,7 +433,7 @@ if (phase === 'after') {
             const start = performance.now();
             window.auditSockets.at(-1).event({
               type:'transcript.partial', session_id:id, stream_id:'fixture-stream',
-              event_id:`perf-${count}-partial-${rev}`, event_seq:rev,
+              event_id:`perf-${count}-partial-${rev}`, event_seq:0,
               sentence_id:'perf-tail', source_revision:rev, text,
               start_ms:count*1000, end_ms:count*1000+rev*50, mode:'demo'
             });
@@ -384,9 +453,9 @@ if (phase === 'after') {
           observer?.observe({entryTypes:['longtask']});
           for(let rev=21;rev<=40;rev++){
             const text=`Korean English 원문 revision ${rev}`,translated='新译文'.repeat(rev%5+1),start=performance.now();
-            const base={session_id:id,stream_id:'fixture-stream',sentence_id:'perf-final-'+rev,source_revision:1,event_seq:rev*2,mode:'demo'};
+            const base={session_id:id,stream_id:'fixture-stream',sentence_id:'perf-final-'+rev,source_revision:1,event_seq:(rev-21)*2+1,mode:'demo'};
             window.auditSockets.at(-1).event({...base,type:'transcript.final',event_id:`mixed-source-${rev}`,text,start_ms:count*1000+rev*1000,end_ms:count*1000+rev*1000+500});
-            window.auditSockets.at(-1).event({...base,type:'translation.final',event_seq:rev*2+1,event_id:`mixed-mt-${rev}`,
+            window.auditSockets.at(-1).event({...base,type:'translation.final',event_seq:base.event_seq+1,event_id:`mixed-mt-${rev}`,
               translation_revision:1,translation:translated});
             const rendered = () => document.querySelector('.language-subtitle-list [data-timeline-key="segment:fixture-stream:perf-final-' + rev + '"]');
             while(!rendered()?.textContent.includes(translated)){
@@ -417,7 +486,7 @@ if (phase === 'after') {
           await page.waitForFunction(() => document.querySelector('#sentence-perf-0 .segment-details').open);
           const historyTop=await page.locator('.subtitle-list').evaluate(el=>el.scrollTop);
           await page.evaluate(id=>window.auditSockets.at(-1).event({type:'transcript.partial',session_id:id,
-            stream_id:'fixture-stream',event_id:'history-tail',event_seq:100,sentence_id:'perf-tail',
+            stream_id:'fixture-stream',event_id:'history-tail',event_seq:0,sentence_id:'perf-tail',
             source_revision:41,text:'History must not jump',start_ms:5000000,end_ms:5001000,mode:'demo'}),lesson.id);
           await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
           assert.equal(await page.locator('.subtitle-list').evaluate(el=>el.scrollTop),historyTop);
@@ -443,12 +512,18 @@ if (phase === 'after') {
             await page.screenshot({path:resolve(output,'anchor-failure.png')});throw error;
           }
           await page.evaluate(id=>window.auditSockets.at(-1).event({type:'capture.gap',session_id:id,
-            stream_id:'fixture-stream',event_id:'viewport-gap',event_seq:101,incident_id:'viewport-gap',
+            stream_id:'fixture-stream',event_id:'viewport-gap',event_seq:41,incident_id:'viewport-gap',
             start_ms:0,gap_kind:'asr_result_uncertain'}),lesson.id);
-          await page.waitForFunction(anchor=>{
+          try { await page.waitForFunction(anchor=>{
             const node=document.getElementById(anchor.id),list=document.querySelector('.subtitle-list');
             return node && Math.abs(node.getBoundingClientRect().top-list.getBoundingClientRect().top-anchor.y)<2;
-          },anchor);
+          },anchor, { timeout: 5000 }); } catch (error) {
+            console.error('gap anchor failure', anchor, await visibleAnchor(), await page.locator('.subtitle-list').evaluate(el=>({
+              scrollTop:el.scrollTop,total:el.dataset.totalCount,
+            })));
+            await page.screenshot({path:resolve(output,'gap-anchor-failure.png')});
+            throw error;
+          }
           // Hiding the source can move a partly visible row fully above the viewport.
           // Font scaling must preserve the anchor that is actually visible at this point.
           const fontAnchor = await visibleAnchor();

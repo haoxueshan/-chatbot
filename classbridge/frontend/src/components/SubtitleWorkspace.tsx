@@ -1,3 +1,4 @@
+import { applySubtitlePreset, subtitlePresets, type SubtitlePreset, type SubtitleDisplay } from "../lib/subtitleLayout";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowDown, Eye, EyeOff, Maximize2, Mic, Minimize2 } from "lucide-react";
 import { useI18n } from "../i18n/I18nProvider";
@@ -37,6 +38,7 @@ type PanelProps = {
   subscribe: (id: SubtitlePanelId, apply: (anchor: Anchor) => void) => () => void;
   onAnchor: (id: SubtitlePanelId, anchor: Anchor) => void;
   showTime: boolean;
+  defaultFollow?: boolean;
   defaultFontSize: number;
   updateReading: (settings: PanelReading) => void;
   openFullscreen: () => void;
@@ -50,12 +52,12 @@ type PanelProps = {
 };
 
 function SubtitlePanel({ id, items, language, fontSize, demo, jump, sourceActions, divider, positions, detailKeys, restore, subscribe,
-  onAnchor, showTime, defaultFontSize, updateReading, openFullscreen, copyPanel,
+  onAnchor, showTime, defaultFollow, defaultFontSize, updateReading, openFullscreen, copyPanel,
 }: PanelProps) {
   const { t, language: locale } = useI18n();
   const list = useRef<HTMLDivElement>(null);
   const bottom = useRef<HTMLDivElement>(null);
-  const following = useRef(positions.get(id)?.following ?? true);
+  const following = useRef(positions.get(id)?.following ?? defaultFollow ?? true);
   const [followingView, setFollowing] = useState(following.current);
   const expectedTop = useRef<number>();
   const lastAnchor = useRef("");
@@ -230,7 +232,7 @@ function SubtitlePanel({ id, items, language, fontSize, demo, jump, sourceAction
   );
 }
 
-export function SubtitleWorkspace({ sessionId, segments, gaps, languages, showSource, jump, fontSize, demo, sourceActions, controls, fullscreenControls, notify }: {
+export function SubtitleWorkspace({ sessionId, segments, gaps, languages, showSource, jump, fontSize, demo, sourceActions, controls, fullscreenControls, notify, onKnowledgePreset }: {
   sessionId: string;
   segments: Segment[];
   gaps: BridgeEvent[];
@@ -243,11 +245,16 @@ export function SubtitleWorkspace({ sessionId, segments, gaps, languages, showSo
   controls: ReactNode;
   fullscreenControls: ReactNode;
   notify: (message: string) => void;
+  onKnowledgePreset?: (panel: "summary" | "chat" | null) => void;
 }) {
   const { t } = useI18n();
   const [manualCopy, setManualCopy] = useState<string | null>(null);
-  const [normalDisplay, setNormalDisplay] = useState(() => readSubtitleDisplay(sessionId, showSource));
+  const [normalDisplay, setNormalDisplay] = useState(() => readSubtitleDisplay(sessionId, showSource, languages));
   const [fullDisplay, setFullDisplay] = useState<typeof normalDisplay | null>(null);
+  const [preset, setPreset] = useState<SubtitlePreset | "">("");
+  const beforeProjection = useRef<SubtitlePreset | "">("");
+  const [presetLanguage, setPresetLanguage] = useState<TargetLanguage | undefined>(languages[0]);
+  const originalLayout = useRef<SubtitleDisplay>();
   const display = fullDisplay ?? normalDisplay;
   const setDisplay: typeof setNormalDisplay = fullDisplay ? update => setFullDisplay(old =>
     old ? typeof update === "function" ? update(old) : update : old) : setNormalDisplay;
@@ -264,6 +271,8 @@ export function SubtitleWorkspace({ sessionId, segments, gaps, languages, showSo
   const trigger = useRef<HTMLElement | null>(null);
   const fullscreen = useSubtitleFullscreen(workspace, () => {
     setFullDisplay(null);
+    const previousPreset = beforeProjection.current;
+    setPreset(old => old === "projection" ? previousPreset : old);
     const prior = snapshot.current;
     if (prior) {
       positions.current = new Map(prior);
@@ -275,7 +284,7 @@ export function SubtitleWorkspace({ sessionId, segments, gaps, languages, showSo
       else workspace.current?.querySelector<HTMLButtonElement>(".subtitle-fullscreen-button")?.focus();
     });
   });
-  const openFullscreen = (kind?: SubtitlePanelId | "translations") => {
+  const openFullscreen = (kind?: SubtitlePanelId | "translations", override = display) => {
     if (!fullscreen.mode) {
       trigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       snapshot.current = new Map(positions.current);
@@ -283,9 +292,30 @@ export function SubtitleWorkspace({ sessionId, segments, gaps, languages, showSo
     const next = (kind === "translations") ? { ...display, source: false } : kind ? {
       ...display, source: kind === "source", active: kind,
       hidden: languages.filter(code => `translation:${code}` !== kind),
-    } : display;
+    } : override;
     setFullDisplay(next);
     fullscreen.enter();
+  };
+  const switchPreset = (next: SubtitlePreset | "") => {
+    if (!next) {
+      if (originalLayout.current) setNormalDisplay(originalLayout.current);
+      originalLayout.current = undefined;
+      setPreset("");
+      onKnowledgePreset?.(null);
+      return;
+    }
+    const layout = applySubtitlePreset(display, next, languages, presetLanguage);
+    if (!layout) return;
+    if (next === "projection") {
+      beforeProjection.current = preset;
+      setPreset(next);
+      openFullscreen(undefined, layout);
+      return;
+    }
+    originalLayout.current ??= normalDisplay;
+    setPreset(next);
+    setDisplay(layout);
+    onKnowledgePreset?.(next === "study" ? "summary" : next === "chat" ? "chat" : null);
   };
   const grid = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ width: 900, height: 600 });
@@ -354,10 +384,32 @@ export function SubtitleWorkspace({ sessionId, segments, gaps, languages, showSo
   };
   const toggleSource = () => setDisplay(old => ({ ...old, source: !old.source }));
   return <section ref={workspace} className={`subtitle-panel subtitle-workspace${fullscreen.mode === "css" ? " subtitle-maximized" : ""}`}
-    data-fullscreen={fullscreen.mode ?? undefined} aria-label={t("subtitles.workspace")}>
+    data-fullscreen={fullscreen.mode ?? undefined} data-preset={preset || undefined} aria-label={t("subtitles.workspace")}>
     {fullDisplay && <div className="subtitle-fullscreen-status">{fullscreenControls}</div>}
     <div className="subtitle-toolbar">
       {controls}
+      {!fullDisplay && <details className="subtitle-view-options subtitle-preset-options">
+        <summary>{t("workspace.preset")}</summary>
+        <div className="subtitle-view-menu">
+          {languages.length > 1 && <label>{t("workspace.language")}
+            <select value={languages.includes(presetLanguage!) ? presetLanguage : languages[0]}
+              onChange={e => setPresetLanguage(e.target.value as TargetLanguage)}>
+              {languages.map(code => <option key={code} value={code}>{translationLanguageLabel(code)}</option>)}
+            </select>
+          </label>}
+          {!languages.length && <small>{t("workspace.noLanguage")}</small>}
+          {subtitlePresets.map(item => <button className="text-button" type="button" key={item}
+            aria-pressed={preset === item} disabled={!languages.length && ["bilingual", "translation", "multilingual"].includes(item)}
+            onClick={e => {
+              const details = e.currentTarget.closest("details");
+              if (details) details.open = false;
+              switchPreset(item);
+            }}>{t(`workspace.${item}`)}</button>)}
+          <button className="text-button" type="button" disabled={!originalLayout.current} onClick={() => switchPreset("")}>
+            {t("workspace.restore")}
+          </button>
+        </div>
+      </details>}
       <details className="subtitle-view-options subtitle-copy-options">
         <summary>{t("subtitles.copy")}</summary>
         <div className="subtitle-view-menu">
@@ -428,7 +480,7 @@ export function SubtitleWorkspace({ sessionId, segments, gaps, languages, showSo
         if (!detailKeys) { detailKeys = new Set(); details.current.set(id, detailKeys); }
         return <SubtitlePanel key={id} id={id} language={language} items={id === "source" ? timeline : finalized}
           fontSize={typeof display.reading[id]?.size === "number" ? Math.max(14, Math.min(64, display.reading[id]!.size!)) : fontSize}
-          defaultFontSize={fontSize} showTime={display.reading[id]?.time !== false}
+          defaultFontSize={fontSize} defaultFollow={display.follow} showTime={display.reading[id]?.time !== false}
           updateReading={settings => setDisplay(old => ({ ...old, reading: {
             ...old.reading, [id]: { ...old.reading[id], ...settings },
           } }))}

@@ -405,3 +405,4 @@
     font-size: 12px;
   }
 }
+.app-shell { height: var(--cb-visual-height, 100dvh); }
