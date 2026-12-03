@@ -19,8 +19,8 @@ if ($Install) {
 if (-not (Test-Path -LiteralPath $pythonBin)) { throw 'Run with -Install first.' }
 Push-Location $backendDir
 try {
-    & $pythonBin -m alembic upgrade head
-    if ($LASTEXITCODE -ne 0) { throw 'Database migration failed.' }
+    & $pythonBin -m app.cli init-db
+    if ($LASTEXITCODE -ne 0) { throw 'Database preflight failed. Stop existing services, then follow the diagnostic above.' }
     if ($Initialize) {
         & $pythonBin -m app.cli create-admin --username $Username
         if ($LASTEXITCODE -ne 0) { throw 'Administrator initialization failed.' }

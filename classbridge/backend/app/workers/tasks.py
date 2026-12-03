@@ -4,10 +4,11 @@ import contextlib
 import logging
 import hashlib
 from datetime import datetime, timedelta, timezone
-from celery import Celery
+from celery import Celery, signals
 from sqlalchemy import select, case, and_, or_, update, func
 from app.config import settings
-from app.db import SessionLocal
+from app.db import SessionLocal, check_db
+from app.db_schema import DatabaseStartupError
 from app.models import ProcessingTask, Outbox, Session, SegmentRevision, Translation, AudioAsset, RecognitionStream, User, now
 from app.services.events import emit, save_translation, save_final, enqueue, latest_segments
 from app.services.translation_timing import TranslationTiming, wall_queue_ms
@@ -22,6 +23,19 @@ celery_app.conf.update(task_serializer='json',accept_content=['json'],result_ser
     broker_transport_options={'queue_order_strategy':'priority','priority_steps':[0,3,6,9]},
     beat_schedule={'outbox':{'task':'classbridge.dispatch','schedule':.5},'expire-audio':{'task':'classbridge.expire_audio','schedule':3600.0},
                    'recover-abandoned':{'task':'classbridge.recover_abandoned','schedule':60.0}})
+
+
+@signals.worker_init.connect
+@signals.beat_init.connect
+def _require_worker_database(sender, **kwargs):
+    if sender.app is not celery_app:
+        return
+    try:
+        check_db()
+    except DatabaseStartupError as exc:
+        # Celery's signal dispatcher catches Exception. SystemExit aborts the
+        # command before a worker or scheduler can access business tables.
+        raise SystemExit(str(exc)) from None
 
 
 class PendingRemoteTask(Exception):pass

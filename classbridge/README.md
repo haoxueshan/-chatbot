@@ -39,7 +39,7 @@
 
 使用现有环境在PyCharm运行、打断点和排查启动问题，请看 [PYCHARM_DEBUG.md](docs/PYCHARM_DEBUG.md)。项目 `.run/` 提供迁移和后端测试配置；API可直接右键运行或Debug下述入口。
 
-后端可直接右键运行或Debug `backend/main.py`，入口使用 `if __name__ == "__main__"`，当前默认监听0.0.0.0:8000（所有网卡），本机访问地址仍是127.0.0.1:8000。仅需本机监听时传入 `--host 127.0.0.1`。在项目根目录运行 `.venv/Scripts/python.exe backend/main.py` 效果相同。入口自动将工作目录固定为backend，读取根目录.env并复用现有数据库。前端仍单独执行 `npm run dev`。
+后端可直接在 PyCharm 运行或 Debug `backend/main.py`，也可以在项目根目录运行 `.venv/Scripts/python.exe backend/main.py`。默认监听 0.0.0.0:8000，仅需本机监听时传入 `--host 127.0.0.1`。全新本地 SQLite 由 Alembic 初始化，已有库启动前只检查版本与结构。相对 SQLite 路径始终以 `backend` 为基准。若旧库提示需要升级，先停止相关服务，再按 [PyCharm 数据库检查、备份和升级](docs/PYCHARM_DEBUG.md#数据库检查备份和升级) 操作。前端仍单独执行 `npm run dev`。
 
 要求 Python 3.11+、Node.js 22+。Windows 本次实际使用 Python 3.13、Node.js 24；生产容器使用 Python 3.12、Node.js 22 构建。依赖通过 `package-lock.json` 和 `backend/requirements.lock.txt` 约束。
 

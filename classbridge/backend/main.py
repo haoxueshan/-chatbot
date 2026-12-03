@@ -10,9 +10,19 @@ def main():
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
 
-    # Resolve relative SQLite/storage paths identically from IDE and terminal.
-    # This must happen before app.main imports the database configuration.
+    # Keep the legacy local storage directory for this development entry point.
+    # SQLite URLs themselves are resolved by app.config for every entry point.
     os.chdir(Path(__file__).resolve().parent)
+    from app.config import settings
+    from app.db import init_db
+    from app.db_schema import DatabaseStartupError
+
+    if settings.environment == "development":
+        try:
+            init_db()
+        except DatabaseStartupError as exc:
+            raise SystemExit(str(exc)) from None
+
     import uvicorn
 
     # A single process lets IDE breakpoints hit API and local background tasks.
@@ -21,4 +31,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main() 
+    main()

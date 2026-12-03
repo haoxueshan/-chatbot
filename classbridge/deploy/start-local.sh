@@ -18,7 +18,7 @@ if "$install"; then
 fi
 if [ ! -x .venv/bin/python ]; then printf 'Run with --install first.\n'; exit 1; fi
 cd backend
-../.venv/bin/python -m alembic upgrade head
+../.venv/bin/python -m app.cli init-db
 if "$initialize"; then ../.venv/bin/python -m app.cli create-admin --username admin; fi
 mkdir -p "$root/.local"
 ../.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-access-log > "$root/.local/api.log" 2>&1 &

@@ -1,9 +1,7 @@
-from pathlib import Path
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import declarative_base, sessionmaker
 from app.config import settings
 
-Path(settings.data_dir).mkdir(parents=True, exist_ok=True)
 Base = declarative_base()
 engine = create_engine(settings.database_url, pool_pre_ping=True,
                        connect_args={'check_same_thread': False} if settings.database_url.startswith('sqlite') else {})
@@ -22,9 +20,12 @@ def get_db():
 
 
 def init_db():
-    import app.models  # noqa
-    from sqlalchemy import text
-    if engine.dialect.name == 'postgresql':
-        with engine.begin() as conn:
-            conn.execute(text('CREATE EXTENSION IF NOT EXISTS vector'))
-    Base.metadata.create_all(engine)
+    from app.db_admin import require_database
+
+    return require_database(engine, initialize=settings.environment == 'development')
+
+
+def check_db():
+    from app.db_admin import require_database
+
+    return require_database(engine)

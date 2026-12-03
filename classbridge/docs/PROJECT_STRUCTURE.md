@@ -116,7 +116,7 @@ flowchart TD
 | `frontend/dist/` | `npm run build` 生成的前端产物；修改 `src/` 后重新构建。 |
 | `backend/.pytest_cache/`、`__pycache__/` | 测试与 Python 运行缓存。 |
 | `.local/` | 本地启动辅助文件、日志等；可能包含本地初始化凭据，不应公开。 |
-| `data/`、`backend/data/` | 当前工作区存在的运行数据目录；实际使用位置由 `DATABASE_URL`、`DATA_DIR` 和启动工作目录决定，不能认为两个目录都在使用。 |
+| `data/`、`backend/data/` | 运行数据目录。SQLite 路径来自 `DATABASE_URL`，相对路径以 `backend/` 为基准。存储目录继续由 `DATA_DIR` 及启动方式决定。 |
 | `backups/` | 数据库与文件备份产物，不是可随意清理的构建缓存。 |
 | `test-results/` | 自动验收生成的测试产物。 |
 | `.env` | 实际服务端配置，可能含密钥。只在受控服务器 / 本机保存，不提交。 |
@@ -336,7 +336,7 @@ flowchart TD
 | `versions/0003_translation_language.py` | 会话 / 译文的目标语言持久化。 |
 | `versions/0004_asr_profiles.py` | 模型配置、会话选择及识别流快照；兼容旧默认配置。旧历史推定配置有来源标记，不能当成当时实测的精确快照。 |
 
-已有数据库升级使用 `alembic upgrade head`。先停止相关写入进程并备份，再按部署文档升级；不能删除数据库重新创建来代替兼容迁移。
+本地已有 SQLite 使用 `python -m app.db_admin check` 检查，停止服务后运行 `python -m app.db_admin upgrade --offline`。生产 PostgreSQL 仍由管理员备份并执行 `alembic upgrade head`。
 
 ## 8. Worker 与 Outbox 为什么同时存在
 

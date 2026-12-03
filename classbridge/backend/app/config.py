@@ -1,12 +1,29 @@
 from functools import lru_cache
 from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
+from urllib.request import url2pathname
 from typing import Literal
 
 
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+
+
+def sqlite_database_path(url):
+    if url.get_backend_name() != 'sqlite' or not url.database or url.database == ':memory:':
+        return None
+    uri = url.query.get('uri') == 'true' and url.database.startswith('file:')
+    if uri and (url.query.get('mode') == 'memory' or url.database == 'file::memory:'):
+        return None
+    path = url2pathname(url.database[5:]) if uri else url.database
+    return (BACKEND_DIR / path).resolve()
+
+
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=str(Path(__file__).resolve().parents[2]/'.env'), extra='ignore', case_sensitive=False)
+    model_config = SettingsConfigDict(env_file=str(Path(__file__).resolve().parents[2]/'.env'),
+                                      extra='ignore', case_sensitive=False, hide_input_in_errors=True)
     app_name: str = 'ClassBridge · 语音理解工作台'
     environment: str = 'development'
     database_url: str = 'sqlite:///./data/classbridge.db'
@@ -80,6 +97,19 @@ class Settings(BaseSettings):
     oss_region: str = 'cn-beijing'
     oss_access_key_id: str = Field(default='', repr=False)
     oss_access_key_secret: str = Field(default='', repr=False)
+
+    @field_validator('database_url')
+    @classmethod
+    def normalize_database_url(cls, value):
+        try:
+            url = make_url(value)
+        except ArgumentError:
+            raise ValueError('DATABASE_URL 格式无效') from None
+        path = sqlite_database_path(url)
+        if path is None:
+            return value
+        name = path.as_uri() if url.query.get('uri') == 'true' and url.database.startswith('file:') else path.as_posix()
+        return url.set(database=name).render_as_string(hide_password=False)
 
     @model_validator(mode='after')
     def validate_audio_limits(self):

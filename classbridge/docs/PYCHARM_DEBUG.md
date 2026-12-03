@@ -12,7 +12,7 @@
 D:\Program Files (x86)\GitDate\同声传译chatbot\classbridge\.venv\Scripts\python.exe
 ```
 
-不需要创建新的venv。升级2026-11-03多语言版本时，需要在现有venv安装新增PDF依赖并迁移到0003，然后再右键运行后端入口；见 [多语言升级命令](MULTILINGUAL_TRANSLATION.md#升级与运行)。Node.js/npm使用现有系统安装。若没有JavaScript/npm运行配置选项，前端在IDE终端启动即可。
+不需要创建新的 venv。升级到 P7 后，旧数据库须完成 0006 后再启动 API。Node.js/npm 使用现有系统安装。若没有 JavaScript/npm 运行配置选项，前端可以在 IDE 终端启动。
 
 ## 先停止占用端口的旧实例
 
@@ -36,12 +36,31 @@ D:\Program Files (x86)\GitDate\同声传译chatbot\classbridge\.venv\Scripts\pyt
 | --- | --- | --- | --- |
 | 名称 | ClassBridge API (Debug) | ClassBridge Database Upgrade | ClassBridge Backend Tests |
 | 目标类型 | 脚本路径 | 模块名称 | 模块名称 |
-| 脚本 / 模块 | `$PROJECT_DIR$/backend/main.py` | alembic | pytest |
-| 参数 | 留空 | `upgrade head` | `tests -q` |
+| 脚本 / 模块 | `$PROJECT_DIR$/backend/main.py` | app.db_admin | pytest |
+| 参数 | 留空 | `upgrade --offline` | `tests -q` |
 | 工作目录 | `$PROJECT_DIR$/backend` | `$PROJECT_DIR$/backend` | `$PROJECT_DIR$/backend` |
 | 解释器 | 项目的现有.venv | 同左 | 同左 |
 
-先运行迁移，再启动API。已有数据库不用重新创建管理员。点击绿色运行或Debug按钮。不要直接右键运行 `app/main.py`，它没有启动ASGI服务器的入口。
+全新本地 SQLite 可直接启动，程序通过 Alembic 初始化。已有库默认只预检。启动提示版本落后时，关闭 API、Worker 和 SQLite 浏览器，再运行 **ClassBridge Database Upgrade**，随后重新运行或 Debug `backend/main.py`。已有管理员和历史数据会保留。`app/main.py` 是 ASGI 应用模块，直接启动请使用 `backend/main.py`。
+
+### 数据库检查、备份和升级
+
+在 `classbridge/backend` 的 PowerShell 中使用项目解释器。
+
+```powershell
+..\.venv\Scripts\python.exe -m app.db_admin check
+..\.venv\Scripts\python.exe -m app.db_admin upgrade --offline
+```
+
+`check` 显示实际 SQLite 绝对路径、数据库记录版本、代码要求的 Alembic head 和结构差异。已存在的版本落后、超前、无版本标记或结构不一致的数据库不会启动业务服务。默认无自动升级。相对 SQLite 路径固定相对于 `classbridge/backend`，PyCharm、Uvicorn、Alembic 和本地 Worker 都使用相同规则。
+
+`upgrade --offline` 先取得 SQLite 独占锁，再检查数据库完整性和外键。它用 SQLite 备份接口复制包含已提交 WAL 变更的数据库，校验备份后才启动迁移。锁会持续到备份、迁移和校验结束。备份一般位于原数据库同级的 `backups` 文件夹。可用 `--backup-dir` 另选目录，或用 `backup --offline` 单独生成一份备份。备份失败时不会执行迁移，迁移事务报错时不会启动业务服务。SQLite 的锁只能确认数据库当前是否可独占，请先关闭可能重连的程序。 [SQLite 独占模式](https://www.sqlite.org/pragma.html#pragma_locking_mode) · [SQLite 备份接口](https://www.sqlite.org/backup.html)
+
+如果 `check` 报告 `unversioned` 且给出匹配版本，可用 `python -m app.db_admin adopt --offline`。此命令重新核对历史表、字段类型、约束、外键、索引和数据完整性，备份后才登记版本。登记 0005 后，再单独执行 `upgrade --offline`。
+
+找不到唯一匹配或出现迁移残留时，请保持服务关闭并保留原库。如果完整性检查能通过，可先用 `backup --offline` 保存一致副本。用临时进程环境变量 `DATABASE_URL` 指向副本，核对 `sqlite_schema`、版本标记和失败迁移的日志。以已知一致的备份复原，或请管理员确定修复步骤并先在副本验证。不要删除 WAL 文件或用 `stamp head` 跳过检查。
+
+生产 PostgreSQL 沿用显式迁移流程。备份后由管理员执行 `python -m alembic upgrade head`，生产 API 和 Celery 只检查版本与结构。此流程无需替换本地 `.env`。
 
 断点调试使用单进程、无自动重载的配置，代码修改后停止并重新Debug。若只需要自动重载，可另建uvicorn模块配置，参数为 `app.main:app --host 127.0.0.1 --port 8000 --reload --no-access-log`，工作目录backend；不要同时运行两个API实例。脚本入口不接受 `--reload`。
 

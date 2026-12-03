@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import logging
 import time
 from collections import defaultdict,deque
 from contextlib import asynccontextmanager
@@ -10,6 +11,9 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from sqlalchemy import text
 from app.config import settings
 from app.db import SessionLocal, init_db
+from app.db_schema import DatabaseStartupError
+
+logger = logging.getLogger('uvicorn.error')
 
 
 @asynccontextmanager
@@ -22,7 +26,11 @@ async def lifespan(app):
         if not settings.origins:raise RuntimeError('Production requires explicit ALLOWED_ORIGINS')
         if settings.task_mode!='celery':raise RuntimeError('Production requires TASK_MODE=celery')
         if any(not value.startswith('https://') for value in settings.origins):raise RuntimeError('Production requires HTTPS ALLOWED_ORIGINS')
-    else:init_db()
+    try:
+        init_db()
+    except DatabaseStartupError as exc:
+        logger.error('%s', exc)
+        raise
     # An interrupted API process cannot keep a phantom microphone running after restart.
     from app.models import Session, RecognitionStream
     from app.services.events import emit
