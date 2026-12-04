@@ -1,12 +1,15 @@
-// Isolated Chromium test. All API calls and sockets use synthetic data.
+// Isolated browser test. All API calls and sockets use synthetic data.
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
+const playwright = require(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
+const engine = process.env.AUDIT_BROWSER || 'chromium';
+assert.ok(['chromium', 'webkit'].includes(engine));
 const origin = process.env.AUDIT_URL || 'http://127.0.0.1:5175';
 const baseline = process.env.AUDIT_BASELINE === '1';
 const accountOnly = process.env.AUDIT_ACCOUNT_ONLY === '1';
-const browser = await chromium.launch();
+const menuOnly = process.env.AUDIT_MENU_ONLY === '1';
+const browser = await playwright[engine].launch();
 const configurations = [
   [1920, 1080, 40], [1440, 900, 80], [1366, 768, 120], [1194, 834, 500],
   [1180, 820, 40], [1024, 768, 40], [834, 1194, 80], [820, 1180, 40],
@@ -14,12 +17,21 @@ const configurations = [
 ];
 
 try {
-  for (const [width, height, loaded, detail] of accountOnly ? [] : baseline ? configurations.slice(0, 4) : configurations) {
+  const cases = menuOnly ? [[834, 1194, 40]] : baseline ? configurations.slice(0, 4) : configurations;
+  for (const [width, height, loaded, detail] of accountOnly ? [] : cases) {
     const context = await browser.newContext({ viewport: { width, height }, hasTouch: width <= 1194 });
     await context.addInitScript(() => {
       window.workspaceCommits = 0;
       window.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
-        supportsFiber: true, inject: () => 1, onCommitFiberUnmount() {},
+        supportsFiber: true,
+        renderers: new Map(),
+        inject(renderer) {
+          const id = this.renderers.size + 1;
+          this.renderers.set(id, renderer);
+          return id;
+        },
+        onScheduleFiberRoot() {},
+        onCommitFiberUnmount() {},
         onCommitFiberRoot() { window.workspaceCommits++; },
       };
     });
@@ -35,6 +47,7 @@ try {
     const target = rows[loaded === 80 ? 24 : Math.floor(loaded / 2)];
     const log = [];
     let removed = false;
+    let pinned = true;
     let refused = false;
     const failedResource = loaded === 80 ? 'folders' : width === 820 ? 'list' : width === 320 ? 'nav' : '';
     let failedOnce = false;
@@ -54,7 +67,7 @@ try {
         value = [{ id: 'folder', name: 'Mock folder', session_count: current.length }];
       }
       if (path === '/sessions' && view === 'navigation') {
-        value = { recent: removed ? current.slice(0, 8) : [target, ...current.slice(0, 7)], pinned: removed ? [] : [target] };
+        value = { recent: removed ? current.slice(0, 8) : [target, ...current.slice(0, 7)], pinned: !removed && pinned ? [target] : [] };
       }
       if (path === '/sessions' && view === 'workspace') {
         const offset = Number(url.searchParams.get('offset'));
@@ -85,8 +98,16 @@ try {
           }
           value = {ok: true};
         }
+        else if (method === 'PATCH') {
+          pinned = route.request().postDataJSON().pinned;
+          value = { id: target.id, title: target.title, pinned };
+        }
         else if (!removed) value = { ...target, segments: [], stages: [], event_seq: 0 };
         else { status = 404; value = { detail: { code: 'not_found', message: '会话不存在' } }; }
+      }
+      if (path === `/sessions/${target.id}/folder` && method === 'PATCH') {
+        target.folder_id = route.request().postDataJSON().folder_id;
+        value = { ok: true };
       }
       if (path === `/sessions/${target.id}/exists`) {
         status = removed ? 404 : 200;
@@ -137,12 +158,114 @@ try {
     }
     const row = list.filter({ has: page.locator(`.session-row[title="${target.title}"]`) });
     const action = row.locator('summary');
-    const open = () => width <= 1194 ? action.tap() : action.click();
+    const activate = locator => width <= 1194 ? locator.tap() : locator.click();
+    const open = () => activate(action);
     const openDeletion = async () => {
       await open();
-      await row.getByRole('button', {name: '删除会话'}).click();
+      await activate(row.getByRole('button', {name: '删除会话'}));
     };
     const dialog = page.getByRole('dialog', {name: '删除会话'});
+    if (menuOnly) {
+      await open();
+      await action.focus();
+      const remove = row.getByRole('button', {name: '删除会话'});
+      await remove.evaluate(button => {
+        const menu = button.closest('details');
+        const describe = node => node instanceof Element ? node.tagName.toLowerCase() : null;
+        window.menuTrace = [];
+        for (const type of ['pointerdown', 'pointerup', 'click', 'blur', 'focusout', 'toggle']) {
+          document.addEventListener(type, event => {
+            window.menuTrace.push({
+              event: type, target: describe(event.target), related: describe(event.relatedTarget),
+              active: describe(document.activeElement), open: menu.open,
+            });
+          }, true);
+        }
+        // Reproduce a touch that removes summary focus without focusing the button.
+        button.addEventListener('pointerdown', () => (menu.querySelector('summary')).blur(), { once: true });
+      });
+      await remove.tap();
+      try {
+        await dialog.waitFor({ timeout: 2500 });
+      } finally {
+        console.log(JSON.stringify({ engine, events: await page.evaluate(() => window.menuTrace) }));
+      }
+      const trace = await page.evaluate(() => window.menuTrace);
+      assert.ok(trace.some(event => event.event === 'focusout' && event.related === null));
+      assert.ok(trace.some(event => event.event === 'click' && event.target === 'button' && event.open));
+      assert.equal(log.filter(event => event.method === 'DELETE').length, 0);
+      await dialog.getByRole('button', {name: '取消'}).tap();
+      await dialog.waitFor({state: 'hidden'});
+      const focusedOnTrigger = () => page.waitForFunction(title => document.activeElement?.closest('.session-entry')
+        ?.querySelector('.session-row')?.getAttribute('title') === title && document.activeElement?.tagName === 'SUMMARY', target.title);
+      await focusedOnTrigger();
+      const menu = row.locator('.session-row-tools');
+      const closed = () => menu.locator(':scope > .session-move').waitFor({ state: 'hidden' });
+      const other = list.first().locator('summary');
+      await open();
+      await other.tap();
+      await closed();
+      await other.press('Escape');
+      await open();
+      await page.locator('.workspace-stats').tap();
+      await closed();
+      await action.press('Enter');
+      await page.keyboard.press('Tab');
+      assert.equal(await row.getByRole('button', {name: '打开会话'}).evaluate(el => el === document.activeElement), true);
+      await page.keyboard.press('Tab');
+      assert.equal(await row.getByRole('button', {name: '重命名'}).evaluate(el => el === document.activeElement), true);
+      await page.keyboard.press('Enter');
+      const rename = page.getByRole('dialog', {name: '重命名'});
+      assert.equal(await rename.locator('input').inputValue(), target.title);
+      await page.waitForFunction(() => document.activeElement?.matches('[role="dialog"] input'));
+      await page.keyboard.press('Escape');
+      await rename.waitFor({state: 'hidden'});
+      await focusedOnTrigger();
+      await open();
+      await row.getByRole('button', {name: '会话信息'}).tap();
+      const info = page.getByRole('dialog', {name: '会话信息'});
+      await info.getByRole('button').tap();
+      await info.waitFor({state: 'hidden'});
+      await focusedOnTrigger();
+      for (const [label, expected] of [['取消置顶', false], ['置顶', true]]) {
+        await open();
+        await Promise.all([
+          page.waitForResponse(response => response.url().endsWith(`/sessions/${target.id}`) && response.request().method() === 'PATCH'),
+          row.getByRole('button', {name: label, exact: true}).tap(),
+        ]);
+        assert.equal(pinned, expected);
+        await closed();
+      }
+      await open();
+      const folder = row.getByRole('combobox');
+      await folder.tap();
+      assert.equal(await menu.evaluate(el => el.open), true);
+      await Promise.all([
+        page.waitForResponse(response => response.url().endsWith(`/sessions/${target.id}/folder`)),
+        folder.selectOption(''),
+      ]);
+      assert.equal(target.folder_id, null);
+      await closed();
+      await open();
+      const exportLink = row.getByRole('link', {name: /Markdown/});
+      assert.equal(await exportLink.getAttribute('href'), `/api/sessions/${target.id}/export?format=md`);
+      // Browser-managed downloads need not pass through Playwright's request routing.
+      await exportLink.evaluate(link => {
+        link.href = 'data:text/markdown,%23%20Mock%20export';
+        link.download = 'mock.md';
+      });
+      const [download] = await Promise.all([
+        page.waitForEvent('download', { timeout: 8000 }),
+        exportLink.tap(),
+      ]);
+      assert.equal(download.suggestedFilename(), 'mock.md');
+      await closed();
+      await open();
+      await row.getByRole('button', {name: '打开会话'}).tap();
+      await page.waitForURL(`**/#session/${target.id}`);
+      await page.evaluate(() => { location.hash = 'home'; });
+      await countIs(40);
+    }
     if (detail) {
       await row.locator('.session-row').click();
       await page.waitForURL(`**/#session/${target.id}`);
@@ -151,7 +274,7 @@ try {
     } else {
       await openDeletion();
       if (!baseline) {
-        await dialog.getByRole('button', {name: '取消'}).click();
+        await activate(dialog.getByRole('button', {name: '取消'}));
         assert.equal(log.filter(event => event.method === 'DELETE').length, 0);
         await openDeletion();
       }
@@ -162,7 +285,7 @@ try {
     const before = detail ? null : await scroll();
     if (width === 320) {
       const refusalStart = log.length;
-      await dialog.getByRole('button', {name: '删除会话'}).click();
+      await activate(dialog.getByRole('button', {name: '删除会话'}));
       await dialog.getByRole('alert').filter({ hasText: '模拟：会话正在录音' }).waitFor();
       assert.equal(await row.count(), 1);
       assert.equal(log.slice(refusalStart).filter(event => event.method === 'DELETE').length, 1);
@@ -170,7 +293,7 @@ try {
     }
     const commitsBefore = await page.evaluate(() => window.workspaceCommits);
     const from = log.length;
-    await dialog.getByRole('button', {name: '删除会话'}).click();
+    await activate(dialog.getByRole('button', {name: '删除会话'}));
     if (baseline) {
       await dialog.waitFor({state: 'hidden'});
       await countIs(40);
@@ -225,7 +348,7 @@ try {
       commits: await page.evaluate(() => window.workspaceCommits) - commitsBefore, updates }));
     await context.close();
   }
-  if (!baseline) {
+  if (!baseline && !menuOnly) {
     const page = await browser.newPage();
     const old = { id: 'old-session', title: 'Previous account data', kind: 'classroom', mode: 'demo',
       status: 'idle', created_at: '2026-12-01T00:00:00Z' };

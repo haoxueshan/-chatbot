@@ -11,6 +11,7 @@ export function Dialog({
   close,
   busy = false,
   className,
+  returnFocusTo,
 }: {
   children: ReactNode;
   title: string;
@@ -18,11 +19,12 @@ export function Dialog({
   close: () => void;
   busy?: boolean;
   className?: string;
+  returnFocusTo?: HTMLElement | null;
 }) {
   const opener = useRef(
-    typeof document === "undefined"
+    returnFocusTo ?? (typeof document === "undefined"
       ? null
-      : (document.activeElement as HTMLElement | null),
+      : (document.activeElement as HTMLElement | null)),
   );
   return (
     <Primitive.Root

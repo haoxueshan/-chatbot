@@ -25,6 +25,14 @@ const statuses = ["idle", "preparing", "recording", "processing", "stopped", "co
 const sorts = ["newest", "oldest", "longest", "shortest", "title_asc", "title_desc"] as const;
 const days = ["today", "week", "month", "custom"] as const;
 
+function closeSessionMenu(control: HTMLElement, restoreFocus = true) {
+  const menu = control.closest("details");
+  const trigger = menu?.querySelector("summary") ?? null;
+  if (menu) menu.open = false;
+  if (restoreFocus) trigger?.focus({ preventScroll: true });
+  return trigger;
+}
+
 export function Home({
   sessions, folderNavigation, moveSession, moveSessions, moving, search, setSearch, create, select, library,
   filters = initialSessionFilters, updateFilters, summary, listState = "idle", loadMore, reloadList, pins = [], onManage, onRemove,
@@ -57,7 +65,9 @@ export function Home({
   const [compact, setCompact] = useState(() => {
     try { return localStorage.getItem("classbridge.sessions.compact") === "true"; } catch { return false; }
   });
-  const [dialog, setDialog] = useState<{ type: "rename" | "info" | "delete"; row: Session } | null>(null);
+  const [dialog, setDialog] = useState<{
+    type: "rename" | "info" | "delete"; row: Session; trigger: HTMLElement | null;
+  } | null>(null);
   const [title, setTitle] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -109,6 +119,12 @@ export function Home({
     try { await action(); if (close) setDialog(null); }
     catch (e) { setError(e instanceof Error ? safeDiagnostic(e.message) : t("common.error")); }
     finally { setBusy(false); }
+  };
+  const showSessionDialog = (control: HTMLElement, type: "rename" | "info" | "delete", row: Session) => {
+    const trigger = closeSessionMenu(control, false);
+    if (type === "rename") setTitle(row.title);
+    setError("");
+    setDialog({ type, row, trigger });
   };
   return <div className={`home page-scroll${compact ? " home-compact" : ""}`}>
     <div className="page-width">
@@ -227,9 +243,14 @@ export function Home({
                     openMenu.current = next;
                   } else if (openMenu.current === next) openMenu.current = null;
                 }}
-                onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) e.currentTarget.open = false; }}
+                onBlur={e => {
+                  // A touch can blur the summary without giving its target focus.
+                  // Pointer dismissal is handled separately by closeOutside.
+                  if (e.relatedTarget instanceof Node && !e.currentTarget.contains(e.relatedTarget))
+                    e.currentTarget.open = false;
+                }}
                 onKeyDown={e => { if (e.key === "Escape") {
-                  e.preventDefault(); e.currentTarget.open = false; e.currentTarget.querySelector("summary")?.focus();
+                  e.preventDefault(); closeSessionMenu(e.currentTarget);
                 } }}>
                 <summary aria-label={t("home.actionsTitle", { title: session.title })} title={t("home.actions")}
                   onClick={e => {
@@ -238,31 +259,33 @@ export function Home({
                   }}><span aria-hidden="true">•••</span></summary>
                 <div className="session-move">
                   {onManage && <>
-                    <button type="button" disabled={batchDisabled} onClick={() => select(session)}>{t("workspace.open")}</button>
+                    <button type="button" disabled={batchDisabled} onClick={e => {
+                      closeSessionMenu(e.currentTarget);
+                      select(session);
+                    }}>{t("workspace.open")}</button>
                     <button type="button" disabled={busy || batchDisabled || ["recording", "preparing", "processing"].includes(session.status)}
-                      onClick={e => {
-                        const menu = e.currentTarget.closest("details"); menu?.querySelector("summary")?.focus();
-                        if (menu) menu.open = false; setTitle(session.title); setError(""); setDialog({ type: "rename", row: session });
-                      }}>{t("workspace.rename")}</button>
-                    <button type="button" disabled={busy || batchDisabled} onClick={() => void run(() => onManage(session.id, { pinned: !pinned }))}>
+                      onClick={e => showSessionDialog(e.currentTarget, "rename", session)}>{t("workspace.rename")}</button>
+                    <button type="button" disabled={busy || batchDisabled} onClick={e => {
+                      closeSessionMenu(e.currentTarget);
+                      void run(() => onManage(session.id, { pinned: !pinned }));
+                    }}>
                       {t(pinned ? "workspace.unpin" : "workspace.pin")}
                     </button>
-                    <button type="button" onClick={e => {
-                      const menu = e.currentTarget.closest("details"); menu?.querySelector("summary")?.focus();
-                      if (menu) menu.open = false; setDialog({ type: "info", row: session });
-                    }}>{t("workspace.info")}</button>
+                    <button type="button" onClick={e => showSessionDialog(e.currentTarget, "info", session)}>{t("workspace.info")}</button>
                   </>}
                   <label>{t("home.moveTo")}<select aria-label={t("home.moveSession", { title: session.title })}
-                    value={session.folder_id || ""} disabled={batchDisabled} onChange={e => void moveSession(session.id, e.target.value)}>
+                    value={session.folder_id || ""} disabled={batchDisabled} onChange={e => {
+                      const destination = e.currentTarget.value;
+                      closeSessionMenu(e.currentTarget);
+                      void moveSession(session.id, destination);
+                    }}>
                     <option value="">{t("folders.unfiled")}</option>
                     {folderNavigation.folders.map(folder => <option key={folder.id} value={folder.id}>{folder.name}</option>)}
                   </select></label>
-                  {onManage && <a href={`/api/sessions/${encodeURIComponent(session.id)}/export?format=md`} download>{t("sessionTools.export")} Markdown</a>}
+                  {onManage && <a href={`/api/sessions/${encodeURIComponent(session.id)}/export?format=md`} download
+                    onClick={e => closeSessionMenu(e.currentTarget)}>{t("sessionTools.export")} Markdown</a>}
                   {onRemove && <button type="button" className="danger" disabled={busy || batchDisabled || ["recording", "preparing", "processing"].includes(session.status)}
-                    onClick={e => {
-                      const menu = e.currentTarget.closest("details"); menu?.querySelector("summary")?.focus();
-                      if (menu) menu.open = false; setError(""); setDialog({ type: "delete", row: session });
-                    }}>{t("workspace.remove")}</button>}
+                    onClick={e => showSessionDialog(e.currentTarget, "delete", session)}>{t("workspace.remove")}</button>}
                 </div>
               </details>}
             </div>;
@@ -278,10 +301,13 @@ export function Home({
       </section>
     </div>
     {dialog && <Dialog title={t(dialog.type === "rename" ? "workspace.rename" : dialog.type === "delete" ? "workspace.remove" : "workspace.info")}
-      busy={busy} close={() => setDialog(null)}>
+      busy={busy} returnFocusTo={dialog.trigger} close={() => setDialog(null)}>
       <h2>{dialog.row.title}</h2>
-      {dialog.type === "info" ? <p>{names(dialog.row).join(" / ") || t("workspace.noLanguage")} · {stateLabel(dialog.row.status)}
-        {" · "}{formatDate(language, dialog.row.created_at)}</p> : <form onSubmit={e => {
+      {dialog.type === "info" ? <>
+        <p>{names(dialog.row).join(" / ") || t("workspace.noLanguage")} · {stateLabel(dialog.row.status)}
+          {" · "}{formatDate(language, dialog.row.created_at)}</p>
+        <Button variant="secondary" onClick={() => setDialog(null)}>{t("common.dismiss")}</Button>
+      </> : <form onSubmit={e => {
         e.preventDefault();
         if (batchDisabled) return;
         if (dialog.type === "rename" && title.trim() && onManage) void run(() => onManage(dialog.row.id, { title }), true);
@@ -290,7 +316,7 @@ export function Home({
         {dialog.type === "rename" ? <Input aria-label={t("newSession.name")} required maxLength={250} value={title}
           onChange={e => setTitle(e.target.value)}/> : <SessionDeleteDetails session={dialog.row}/>}
         {error && <p role="alert">{error}</p>}
-        <Button variant="secondary" disabled={busy} onClick={() => setDialog(null)}>{t("folders.cancel")}</Button>
+        <Button type="button" variant="secondary" disabled={busy} onClick={() => setDialog(null)}>{t("folders.cancel")}</Button>
         <Button disabled={busy || batchDisabled || (dialog.type === "rename" && !title.trim())}
           variant={dialog.type === "delete" ? "destructive" : "primary"}
           type="submit">{t(dialog.type === "rename" ? "workspace.rename" : busy ? "workspace.removing" : "workspace.remove")}</Button>

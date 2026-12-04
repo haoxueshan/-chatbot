@@ -1029,6 +1029,8 @@ test("session actions retain move semantics and Escape returns focus without ope
   const target=details.querySelector('select')!;
   await act(async()=>{target.value="course";target.dispatchEvent(new Event("change",{bubbles:true}));});
   assert.deepEqual(moves,[["lesson","course"]]);assert.equal(opens,0);
+  assert.equal(details.open,false);
+  details.open=true;
   await act(async()=>target.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true})));
   assert.equal(details.open,false);assert.equal(document.activeElement,details.querySelector('summary'));
 });
