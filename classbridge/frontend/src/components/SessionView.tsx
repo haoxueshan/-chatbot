@@ -191,6 +191,7 @@ export function SessionView({
   saveRecognitionLanguage,
   changeTargets,
   onActivity,
+  onAuthenticationExpired,
   refresh,
   refreshStatus = refresh,
   back,
@@ -204,6 +205,7 @@ export function SessionView({
   saveRecognitionLanguage: (language: ASRLanguageMode) => Promise<void>;
   changeTargets?: (languages: TargetLanguage[]) => Promise<void>;
   onActivity: (active: boolean) => void;
+  onAuthenticationExpired: () => void;
   refresh: () => void;
   refreshStatus?: () => void;
   back: () => void;
@@ -232,7 +234,7 @@ export function SessionView({
   const live = useLive(session, refreshStatus, {
     deviceId: microphoneId,
     processingMode: preferences.audio_processing_mode || "standard",
-  }, preferences.audio_runtime, refresh);
+  }, preferences.audio_runtime, refresh, onAuthenticationExpired);
   const refreshMicrophones = () => {
     const generation=++deviceGeneration.current;
     if (typeof navigator === "undefined" || !navigator.mediaDevices?.enumerateDevices) {

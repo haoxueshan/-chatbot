@@ -3,6 +3,7 @@ from collections import defaultdict
 from sqlalchemy import select, update
 from sqlalchemy.orm.attributes import set_committed_value
 from app.models import Session, Event, SegmentRevision, Translation, ProcessingTask, Outbox, uid
+from app.services.accounts import business_access
 from app.services import translation_dispatch  # register commit/rollback hooks
 from app.services.translation_languages import legacy_target, task_target, translation_task_key
 
@@ -138,12 +139,16 @@ def save_final(db, session_id, stream_id, sentence_id, revision, text, start_ms,
     db.add(row); db.flush()
     payload = emit(db,session,'transcript.final',sentence_id=sentence_id,stream_id=stream_id,
                   source_revision=revision,translation_revision=0,start_ms=start_ms,end_ms=end_ms,text=text,status='final',latency=latency or {})
-    enqueue(db,session.user_id,'index_segment',f'index:{row.id}',{'segment_id':row.id},session_id=session_id)
+    may_queue = business_access(db, session.user_id)
+    if may_queue:
+        enqueue(db,session.user_id,'index_segment',f'index:{row.id}',{'segment_id':row.id},session_id=session_id)
     ready = translation if isinstance(translation, dict) else (
         {legacy_target(session.target_languages): translation} if translation is not None else {})
     for language in session.target_languages:
         if language in ready:
             save_translation(db,row.id,ready[language],target_language=language)
+            continue
+        if not may_queue:
             continue
         task_payload={'segment_id':row.id,'source_revision':revision,'target_language':language}
         task=enqueue(db,session.user_id,'translate',translation_task_key(row.id,language),task_payload,session_id=session_id)

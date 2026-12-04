@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -18,6 +17,8 @@ from app.db import get_db
 from app.models import AudioAsset, Chat, Chunk, Citation, Document, Session, User, uid
 from app.providers.aliyun import AliyunProvider, ProviderError
 from app.services.events import enqueue
+from app.services.accounts import lock_account
+from app.providers.transport import blocking_call
 from app.services.knowledge import answer_question
 from app.services.rag_answering import RequestedLanguage
 from app.services.storage import get_storage, signer
@@ -80,16 +81,33 @@ async def upload_document(file: UploadFile = File(...), session_id: str | None =
     document_id = uid()
     key = f"documents/{user.id}/{document_id}/v1{extension}"
     storage = get_storage()
-    await asyncio.to_thread(storage.put, key, bytes(data))
-    document = Document(id=document_id, user_id=user.id, session_id=session_id, name=name, content_type=content_types[extension], storage_key=key, size_bytes=len(data), status="pending")
+    if not lock_account(db, user.id, business=True):
+        raise HTTPException(403, detail={"code": "account_unavailable", "message": "账户当前不可用"})
+    if session_id:
+        owned_session(db, user.id, session_id)
+    # Persist the key before I/O so interruption or a failed cleanup still
+    # leaves a reference for session and account deletion.
+    document = Document(id=document_id, user_id=user.id, session_id=session_id, name=name, content_type=content_types[extension], storage_key=key, size_bytes=len(data), status="uploading")
+    db.add(document)
+    db.commit()
+    if not lock_account(db, user.id, business=True):
+        raise HTTPException(403, detail={"code": "account_unavailable", "message": "账户当前不可用"})
+    if not db.get(Document, document_id, populate_existing=True):
+        raise HTTPException(409, detail="上传目标已删除")
     try:
-        db.add(document)
+        await blocking_call(storage.put, key, bytes(data))
+        document.status = "pending"
         db.flush()
         enqueue(db, user.id, "document", f"document:{document.id}:1", {"document_id": document.id, "mode": mode}, document_id=document.id)
         db.commit()
     except Exception:
         db.rollback()
-        await asyncio.to_thread(storage.delete, key)
+        if lock_account(db, user.id, business=True):
+            failed = db.get(Document, document_id)
+            if failed and failed.status == "uploading":
+                failed.status = "failed"
+                failed.error = "上传未完成"
+            db.commit()
         raise
     return public_document(document)
 
@@ -113,6 +131,8 @@ def document_file(document_id: str, user: User = Depends(current_user), db: DBSe
 
 @router.delete("/documents/{document_id}")
 def delete_document(document_id: str, user: User = Depends(current_user), db: DBSession = Depends(get_db)):
+    if not lock_account(db, user.id, business=True):
+        raise HTTPException(403, detail={"code": "account_unavailable", "message": "账户当前不可用"})
     document = owned_document(db, user.id, document_id)
     if document.session_id:
         session = owned_session(db, user.id, document.session_id)
@@ -137,8 +157,11 @@ def signed_object(token: str = Query(max_length=4096), db: DBSession = Depends(g
     except (BadSignature, KeyError, TypeError) as exc:
         raise HTTPException(403, detail={"code": "expired_link", "message": "访问链接无效或已过期。"}) from exc
     # A still-valid URL becomes unusable immediately when the underlying record is deleted.
-    doc = db.scalar(select(Document).where(Document.storage_key == key))
-    asset = db.scalar(select(AudioAsset).where(AudioAsset.storage_key == key))
+    doc = db.scalar(select(Document).join(User, User.id == Document.user_id).where(
+        Document.storage_key == key, User.status == 'active', User.must_change_password.is_(False)))
+    asset = db.scalar(select(AudioAsset).join(Session, Session.id == AudioAsset.session_id)
+        .join(User, User.id == Session.user_id).where(
+            AudioAsset.storage_key == key, User.status == 'active', User.must_change_password.is_(False)))
     if not doc and not asset:
         raise HTTPException(404, detail="文件不存在")
     if asset:

@@ -19,6 +19,10 @@ export type Page = "home" | "session" | "library" | "settings";
 export interface User {
   id: string;
   username: string;
+  status: "active" | "disabled" | "deleting" | "deletion_failed";
+  must_change_password: boolean;
+  created_at: string;
+  last_login_at: string | null;
 }
 export type SourceStatus = "partial" | "final" | "interrupted" | "retired";
 export type TranslationStatus = "pending" | "translating" | "final" | "failed";

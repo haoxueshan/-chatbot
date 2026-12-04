@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, HTTPException
 from anyio import CancelScope
 from app.api.auth import authenticate_cookie, COOKIE_NAME
+from app.services.accounts import FINALIZING, lock_account
 from app.config import settings
 from app.db import SessionLocal
 from app.providers.transport import blocking_call, PCM_BYTES_PER_MS, CaptureTransportMetrics
@@ -160,7 +161,9 @@ class LiveCapture:
 
     async def send(self,payload):
         async def locked_send():
-            async with self.send_lock:await self.ws.send_json(payload)
+            async with self.send_lock:
+                if not getattr(self,'auth_revoked',False) or payload['type']=='authentication.expired':
+                    await self.ws.send_json(payload)
         # Include lock acquisition in the deadline, not only the socket write.
         stamp=time.monotonic()
         try:await asyncio.wait_for(locked_send(),timeout=10)
@@ -334,10 +337,12 @@ class LiveCapture:
     def _prepare_start(self,request_id):
         """Worker-owned DB preparation; only the handoff container crosses threads."""
         with SessionLocal() as db:
-            from app.services.asr_profiles import lock_owner,select
+            from app.services.asr_profiles import select
             from app.providers.asr.factory import create_asr_provider
-            lock_owner(db,self.user_id)
+            if not lock_account(db,self.user_id,business=True) or not self.account_authorized(db):
+                return {'code':'authentication_required','message':'登录已失效'}
             row=db.get(Session,self.session_id)
+            if not row:return {'code':'session_not_accessible','message':'会话不存在'}
             if len(row.target_languages)!=1 and (self.subtitle_protocol!=2 or not settings.multilingual_subtitles_enabled):
                 return {'code':'subtitle_protocol_required','message':'请使用已启用的新版字幕工作台开始此会话'}
             if row.status in ('preparing','recording','processing'):
@@ -407,6 +412,8 @@ class LiveCapture:
         def persist_ready():
             offset=self.offset
             with SessionLocal() as db:
+                if not lock_account(db,self.user_id,business=True) or not self.account_authorized(db):
+                    raise asyncio.CancelledError()
                 row=db.get(Session,self.session_id)
                 if not row or row.active_stream_id!=self.stream_id:raise asyncio.CancelledError()
                 if self.mode=='real':
@@ -453,6 +460,12 @@ class LiveCapture:
                 if key in prepared:setattr(self,key,prepared[key])
             if self.audio_file:self.archive_state='WRITING'
             transition.set()
+
+    def account_authorized(self, db):
+        if not hasattr(self, 'auth_cookie'):
+            return True
+        user = authenticate_cookie(db, self.auth_cookie)
+        return bool(user and user.id == self.user_id and not user.must_change_password)
 
     async def audio(self,data):
         self.audio_rates.record(received=len(data))
@@ -879,22 +892,16 @@ class LiveCapture:
                     await blocking_call(self.audio_file.close);self.audio_file=None
                     audio_id=self.audio_id
                     pcm_bytes=self.audio_bytes
-                    def read_storage_key():
-                        with SessionLocal() as db:
-                            asset=db.get(AudioAsset,audio_id)
-                            return asset.storage_key if asset else None
-                    key=await blocking_call(read_storage_key)
-                    if not key:
-                        raise RuntimeError('Missing archive storage key')
-                    if self.audio_bytes:
-                        from app.services.storage import get_storage
-                        def store_audio():get_storage().put_file(key,self.audio_path)
-                        await blocking_call(store_audio)
                     def commit_archive():
                         with SessionLocal() as db:
+                            if not lock_account(db,self.user_id,statuses=FINALIZING):
+                                raise RuntimeError('Archive owner is missing')
                             asset=db.get(AudioAsset,audio_id)
-                            if not asset or asset.storage_key!=key:
-                                raise RuntimeError('Archive asset missing or changed before commit')
+                            if not asset:
+                                raise RuntimeError('Archive asset is missing')
+                            if pcm_bytes:
+                                from app.services.storage import get_storage
+                                get_storage().put_file(asset.storage_key,self.audio_path)
                             asset.status='ready' if pcm_bytes else 'empty'
                             asset.duration_ms=pcm_bytes//32
                             db.commit()
@@ -968,7 +975,7 @@ class LiveCapture:
                                     asset=db.get(AudioAsset,self.audio_id)
                                     if asset:asset.gaps=[*(asset.gaps or []),payload]
                             row.status='stopped';emit(db,row,'session.state',state='stopped',status='stopped',captured_ms=self.captured_before+elapsed,request_id=self.request_id,diagnostics=final_diagnostics)
-                            if self.ready and latest_segments(db,row.id):enqueue(db,row.user_id,'summarize',f'summary:stop:{self.stream_id}',{'session_id':row.id,'user_id':row.user_id},session_id=row.id)
+                            if self.ready and self.account_authorized(db) and latest_segments(db,row.id):enqueue(db,row.user_id,'summarize',f'summary:stop:{self.stream_id}',{'session_id':row.id,'user_id':row.user_id},session_id=row.id)
                             row.active_stream_id=None
                         db.commit()
                 await self.write_database(finalize)
@@ -1012,6 +1019,7 @@ class LiveCapture:
             if not self.ready or self.stopping or self.pressure.defer_optional or self.pending_processing_tasks>=settings.processing_backlog_degraded:continue
             def summarize():
                 with SessionLocal() as db:
+                    if not lock_account(db,self.user_id,business=True) or not self.account_authorized(db):return
                     row=db.get(Session,self.session_id)
                     if not row or not latest_segments(db,row.id):return
                     enqueue(db,row.user_id,'summarize',f'summary:{self.stream_id}:{int((time.monotonic()-self.started)//settings.summary_interval_seconds)}',{'session_id':row.id,'user_id':row.user_id},session_id=row.id)
@@ -1038,7 +1046,7 @@ async def websocket_session(ws:WebSocket,session_id:str,after_seq:int=0,subtitle
     def authorize():
         with SessionLocal() as db:
             user=authenticate_cookie(db,cookie)
-            if not user:return None,None,None
+            if not user or user.must_change_password:return None,None,None
             row=db.get(Session,session_id)
             if not row or row.user_id!=user.id:return user.id,None,None
             return user.id,row.mode,list(row.target_languages)
@@ -1057,6 +1065,7 @@ async def websocket_session(ws:WebSocket,session_id:str,after_seq:int=0,subtitle
         await old.stop()
         with contextlib.suppress(Exception):await old.ws.close(code=4001,reason='Replaced by new connection')
     capture=LiveCapture(ws,session_id,user_id);capture.mode=mode;capture.subtitle_protocol=subtitle_protocol
+    capture.auth_cookie=cookie
     connections[session_id]=capture
 
     async def publisher():
@@ -1089,19 +1098,43 @@ async def websocket_session(ws:WebSocket,session_id:str,after_seq:int=0,subtitle
             if not row or row.user_id!=user_id:return None,None
             return row.status,list(row.target_languages)
 
-    sender=None
+    async def watch_account():
+        def check():
+            with SessionLocal() as db:
+                return capture.account_authorized(db)
+        while True:
+            await asyncio.sleep(2)
+            try:
+                if await asyncio.wait_for(asyncio.to_thread(check), timeout=2):
+                    continue
+            except Exception:
+                logger.warning('capture_auth_recheck_failed session_id=%s',session_id)
+            capture.auth_revoked=True
+            capture.signal_stop()
+            return
+
+    sender=watcher=None
+    close_code=1000
     try:
         status,capture.target_languages=await blocking_call(read_status)
         if status is None:
             await ws.close(code=4404,reason='session_not_accessible');return
         capture.target_language=legacy_target(capture.target_languages)
         sender=asyncio.create_task(publisher())
+        watcher=asyncio.create_task(watch_account())
         await capture.transient('session.state',state=status,status=status,recovered=True,target_languages=capture.target_languages,
                                 message='记录已恢复；麦克风需手动开启')
         while True:
             receiving=asyncio.create_task(ws.receive())
             try:
-                done,_=await asyncio.wait((receiving,sender),return_when=asyncio.FIRST_COMPLETED)
+                done,_=await asyncio.wait((receiving,sender,watcher),return_when=asyncio.FIRST_COMPLETED)
+                if watcher in done:
+                    close_code=4401
+                    sender.cancel()
+                    await asyncio.gather(sender,return_exceptions=True)
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(capture.transient('authentication.expired'),timeout=1)
+                    break
                 if sender in done:
                     await capture.fail('subtitle_delivery_failed','字幕推送连接失败，采集已停止；已保存原文保留。')
                     break
@@ -1131,12 +1164,12 @@ async def websocket_session(ws:WebSocket,session_id:str,after_seq:int=0,subtitle
     finally:
         with CancelScope(shield=True):
             try:
-                if sender is not None:
-                    sender.cancel()
-                    await asyncio.gather(sender,return_exceptions=True)
+                observers=[task for task in (sender,watcher) if task is not None]
+                for task in observers:task.cancel()
+                await asyncio.gather(*observers,return_exceptions=True)
                 if capture.task and not capture.task.done():
                     try:await capture.gap('连接断开，未发送的音频无法恢复',None)
                     finally:await capture.stop()
             finally:
                 if connections.get(session_id) is capture:connections.pop(session_id,None)
-                with contextlib.suppress(WebSocketDisconnect,RuntimeError,TimeoutError):await asyncio.wait_for(ws.close(),timeout=2)
+                with contextlib.suppress(WebSocketDisconnect,RuntimeError,TimeoutError):await asyncio.wait_for(ws.close(code=close_code),timeout=2)

@@ -10,6 +10,7 @@ from app.config import settings
 from app.db import SessionLocal, check_db
 from app.db_schema import DatabaseStartupError
 from app.models import ProcessingTask, Outbox, Session, SegmentRevision, Translation, AudioAsset, RecognitionStream, User, now
+from app.services.accounts import ACCEPT_RESULTS, business_access, lock_account
 from app.services.events import emit, save_translation, save_final, enqueue, latest_segments, lock_transcript_session
 from app.services.translation_timing import TranslationTiming, wall_queue_ms
 from app.services.translation_languages import task_target, translation_task_key
@@ -22,7 +23,8 @@ celery_app.conf.update(task_serializer='json',accept_content=['json'],result_ser
     task_soft_time_limit=720,task_time_limit=750,broker_connection_retry_on_startup=True,
     broker_transport_options={'queue_order_strategy':'priority','priority_steps':[0,3,6,9]},
     beat_schedule={'outbox':{'task':'classbridge.dispatch','schedule':.5},'expire-audio':{'task':'classbridge.expire_audio','schedule':3600.0},
-                   'recover-abandoned':{'task':'classbridge.recover_abandoned','schedule':60.0}})
+                   'recover-abandoned':{'task':'classbridge.recover_abandoned','schedule':60.0},
+                   'account-deletions':{'task':'classbridge.account_deletions','schedule':5.0,'options':{'expires':5}}})
 
 
 @signals.worker_init.connect
@@ -72,6 +74,8 @@ async def translate(db,task):
     if session.mode == 'demo':
         return {'skipped': 'demo_translation_committed_atomically'}
     user = db.get(User, session.user_id)
+    if not user or user.status != 'active' or user.must_change_password:
+        return {'skipped': 'account_unavailable'}
     terms = (user.settings or {}).get('terms', [])
     reused = None
     spec = translation_spec(settings, terms, language)
@@ -131,7 +135,10 @@ async def translate(db,task):
     if not translated.strip():
         raise ProviderError('format_error', '翻译服务未返回文本，原文已保留。')
 
+    user_id = session.user_id
     db.expire_all()
+    if not lock_account(db, user_id, statuses=ACCEPT_RESULTS):
+        return {'skipped': 'account_deleting'}
     current = lock_transcript_session(db, session_id)
     row = db.get(SegmentRevision, source_id)
     if not row:
@@ -196,6 +203,8 @@ async def reprocess(db,task):
         if job=='submission_uncertain':
             raise ValueError('文件转写提交结果不确定，已停止自动重试以避免重复付费；请先检查云端任务')
         if not job:
+            if not business_access(db,user_id):
+                return {'skipped':'account_unavailable'}
             # Persist intent before submission. A process crash in this window must not silently submit again.
             jobs[audio_id]='submission_uncertain';payload['remote_jobs']=jobs;task.payload=dict(payload);db.commit()
             job=await provider.submit_filetrans(get_storage().signed_url(audio.storage_key,ttl=3600))
@@ -207,6 +216,8 @@ async def reprocess(db,task):
         if not sentences:
             raise ProviderError('empty_transcript','会后识别未返回可用文字，已保留现有字幕；不会用空结果替换原文。')
         db.expire_all()
+        if not lock_account(db, user_id, statuses=ACCEPT_RESULTS):
+            return {'skipped': 'account_deleting'}
         session=lock_transcript_session(db,session_id);audio=db.get(AudioAsset,audio_id);task=db.get(ProcessingTask,task_id)
         if not session or not audio or not task:return {'skipped':'source_deleted'}
         if session.user_id!=user_id or audio.session_id!=session_id:raise ValueError('音频归属已变更')
@@ -268,12 +279,16 @@ def _task_failed_event(db, task, code):
 
 async def execute_task(task_id):
     with SessionLocal() as db:
-        task=db.execute(select(ProcessingTask).where(ProcessingTask.id==task_id).with_for_update()).scalar_one_or_none()
+        task=db.get(ProcessingTask,task_id)
         if task and task.kind==RETIRED_TASK_KIND:
             # Broker deliveries from the old release must never reach a model,
             # even when a retry or an abandoned running task is replayed.
             cancel_retired_task(task);db.commit();return
         if not task or task.status not in ('pending','retry'):return
+        if task.kind != 'cleanup_session_files':
+            if not lock_account(db, task.user_id, business=True):return
+            task = db.get(ProcessingTask, task_id, populate_existing=True)
+            if not task or task.status not in ('pending','retry'):return
         from app.services.audio_pressure import deferred_sessions
         if task.kind in ('summarize','index_segment') and task.session_id in deferred_sessions():return
         if task.kind == 'translate' and (task.attempts or task.payload.get('preview_handoff')):
@@ -324,6 +339,7 @@ async def execute_task(task_id):
                 db.commit()
                 value=await asyncio.to_thread(render_pdf,content,title) if format=='pdf' else content.encode('utf-8')
                 db.expire_all()
+                if not lock_account(db,user_id,statuses=ACCEPT_RESULTS):return
                 row=lock_transcript_session(db,session_id)
                 task=db.get(ProcessingTask,task_id)
                 if not row or row.user_id!=user_id or not task or task.status!='running':return
@@ -344,7 +360,7 @@ async def execute_task(task_id):
                 db.commit()
         except PendingRemoteTask:
             db.rollback();task=db.get(ProcessingTask,task_id)
-            if task:
+            if task and lock_account(db,task.user_id,statuses=ACCEPT_RESULTS):
                 polls=int(task.payload.get('poll_count',0))+1
                 task.payload={**task.payload,'poll_count':polls}
                 # Polling an existing cloud job does not submit another paid inference.
@@ -359,6 +375,7 @@ async def execute_task(task_id):
                 except Exception:
                     logger.warning('export_cleanup_failed task_id=%s',task_id)
             if not task:return
+            if task.kind!='cleanup_session_files' and not lock_account(db,task.user_id,statuses=ACCEPT_RESULTS):return
             from app.providers.errors import ProviderError
             retryable=task.kind=='cleanup_session_files' or (task.kind!='translate' and isinstance(exc,ProviderError) and exc.retryable)
             task.error=exc.message if isinstance(exc,ProviderError) else (str(exc)[:500] if isinstance(exc,ValueError) else '后台处理失败，请查看服务端错误类型')
@@ -375,7 +392,9 @@ def process_task(task_id):asyncio.run(execute_task(task_id))
 def pending_task_ids(db):
     if cancel_retired_tasks(db):db.commit()
     current=now()
-    query=db.query(ProcessingTask).filter(ProcessingTask.status.in_(['pending','retry']))
+    query=db.query(ProcessingTask).join(User,User.id==ProcessingTask.user_id).filter(
+        ProcessingTask.status.in_(['pending','retry']),
+        or_(ProcessingTask.kind=='cleanup_session_files',and_(User.status=='active',User.must_change_password.is_(False))))
     from app.services.audio_pressure import deferred_sessions
     pressured=deferred_sessions()
     if pressured:
@@ -415,6 +434,7 @@ def dispatch_outbox():
                 age,_=wall_queue_ms(box.dispatched_at,now())
                 if age<30000:continue # Durable outbox recovers lost broker delivery.
             task=db.get(ProcessingTask,task_id)
+            if not task:continue
             waiting_ms,_=wall_queue_ms(task.created_at,now())
             process_task.apply_async(args=[task_id],priority=0 if task.kind=='translate' or waiting_ms>=30000 else 6)
             if box:box.dispatched_at=now()
@@ -424,7 +444,9 @@ def dispatch_outbox():
 @celery_app.task(name='classbridge.expire_audio')
 def expire_audio():
     from app.services.storage import delete_audio_files
+    from app.services.user_deletion import purge_audit
     with SessionLocal() as db:
+        purge_audit(db)
         for asset in db.query(AudioAsset).filter(AudioAsset.status.in_(['ready','failed','empty']),AudioAsset.expires_at<now()).all():
             delete_audio_files(asset);asset.status='expired'
         db.commit()
@@ -434,7 +456,10 @@ def expire_audio():
 def recover_abandoned():
     with SessionLocal() as db:
         cancel_retired_tasks(db)
-        for task in db.query(ProcessingTask).filter(ProcessingTask.status=='running',ProcessingTask.updated_at<now()-timedelta(minutes=15)):
+        overdue = db.query(ProcessingTask).join(User,User.id==ProcessingTask.user_id).filter(
+            ProcessingTask.status=='running', ProcessingTask.updated_at<now()-timedelta(minutes=15),
+            or_(ProcessingTask.kind=='cleanup_session_files', User.status.in_(ACCEPT_RESULTS)))
+        for task in overdue:
             if task.kind=='cleanup_session_files' and task.attempts<task.max_attempts:
                 task.status='retry'
                 continue
@@ -444,8 +469,19 @@ def recover_abandoned():
         db.commit()
 
 
+@celery_app.task(name='classbridge.account_deletions', ignore_result=True)
+def process_account_deletions():
+    from app.services.user_deletion import UserDeletionService, pending_deletions
+    with SessionLocal() as db:
+        job_ids = pending_deletions(db)
+    for job_id in job_ids:
+        with SessionLocal() as db:
+            UserDeletionService().execute(db, job_id)
+
+
 async def local_worker_loop():
     active={};last_cleanup=0
+    deletion_worker=None;last_deletion_check=0
     from app.services import translation_dispatch
     wakeup=asyncio.Event()
     translation_dispatch.worker_loop=asyncio.get_running_loop()
@@ -457,7 +493,9 @@ async def local_worker_loop():
             if len(active)<2:
                 with SessionLocal() as db:
                     ids=pending_task_ids(db)
-                    kinds={tid:db.get(ProcessingTask,tid).kind for tid in ids}
+                    kinds=dict(db.execute(select(ProcessingTask.id,ProcessingTask.kind)
+                                          .where(ProcessingTask.id.in_(ids))).all())
+                ids=[tid for tid in ids if tid in kinds]
                 if any(kind=='translate' for kind,_ in active.values()):
                     ids=sorted(ids,key=lambda tid:kinds[tid]=='translate')
                 for tid in ids:
@@ -469,7 +507,17 @@ async def local_worker_loop():
                         and any(kind!='translate' for kind,_ in active.values())):continue
                     active[tid]=(kinds[tid],asyncio.create_task(execute_task(tid)))
             if asyncio.get_running_loop().time()-last_cleanup>60:
-                expire_audio();recover_abandoned();last_cleanup=asyncio.get_running_loop().time()
+                for maintain in (expire_audio,recover_abandoned):
+                    try:maintain()
+                    except Exception as exc:
+                        logger.warning('maintenance_failed task=%s error_type=%s',maintain.name,type(exc).__name__)
+                last_cleanup=asyncio.get_running_loop().time()
+            if (deletion_worker is None or deletion_worker.done()) and asyncio.get_running_loop().time()-last_deletion_check>=5:
+                if deletion_worker:
+                    try:deletion_worker.result()
+                    except Exception:logger.error('account_deletion_worker_failed')
+                last_deletion_check=asyncio.get_running_loop().time()
+                deletion_worker=asyncio.create_task(asyncio.to_thread(process_account_deletions))
             try:await asyncio.wait_for(wakeup.wait(),timeout=settings.translation_poll_seconds)
             except asyncio.TimeoutError:pass
     finally:
@@ -477,6 +525,8 @@ async def local_worker_loop():
         for _,task in active.values():task.cancel()
         for _,task in active.values():
             with contextlib.suppress(asyncio.CancelledError):await task
+        if deletion_worker is not None:
+            await asyncio.gather(deletion_worker,return_exceptions=True)
 
 
 async def isolated_local_worker_loop():

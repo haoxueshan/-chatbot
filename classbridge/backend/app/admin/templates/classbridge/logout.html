@@ -1,0 +1,9 @@
+{% extends "sqladmin/layout.html" %}
+{% block content %}
+<form method="post" action="{{ url_for('admin:logout_submit') }}" class="card card-body">
+  <h2>退出管理员登录</h2>
+  <input type="hidden" name="csrf" value="{{ csrf_token(request) }}">
+  <div><button type="submit" class="btn btn-primary">确认退出</button>
+  <a class="btn btn-secondary" href="{{ url_for('admin:index') }}">取消</a></div>
+</form>
+{% endblock %}

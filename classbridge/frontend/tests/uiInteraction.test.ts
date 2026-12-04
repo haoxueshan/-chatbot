@@ -858,14 +858,14 @@ test("sidebar callbacks, selected route, create and capture navigation lock", as
   assert.equal(button("资料库").title, "资料库");
 });
 
-test("topbar theme callback and offline state, logout disabled during capture", async () => {
+test("topbar theme callback and offline state, account menu disabled during capture", async () => {
   let toggles = 0,
-    logouts = 0;
+    accountOpens = 0;
   const props = {
     title: "工作台",
     dark: false,
     toggle: () => toggles++,
-    logout: () => logouts++,
+    openAccount: () => accountOpens++,
     disabled: true,
     online: false,
     username: "test",
@@ -876,11 +876,13 @@ test("topbar theme callback and offline state, logout disabled during capture", 
   };
   const view = await mount(h(Titlebar, props));
   await click("切换深色主题");
-  await click("退出登录");
+  await click("账户菜单");
   assert.equal(toggles, 1);
-  assert.equal(logouts, 0);
+  assert.equal(accountOpens, 0);
   assert.match(view.container.textContent!, /网络离线/);
-  await view.render(h(Titlebar, { ...props, dark: true }));
+  await view.render(h(Titlebar, { ...props, dark: true, disabled: false }));
+  await click("账户菜单");
+  assert.equal(accountOpens, 1);
   assert.ok(button("切换浅色主题"));
 });
 

@@ -11,7 +11,7 @@ import type { ASRLanguageMode } from "./asrLanguages";
 import { browserAudioLimits, type AudioRuntime } from "./audioRuntime";
 
 export function useLive(session: Session, onSaved: () => void, audioOptions: AudioInputOptions = {}, runtime?: AudioRuntime,
-                        onRecovery?: () => void) {
+                        onRecovery?: () => void, onAuthenticationExpired?: () => void) {
   const audioLimits=useRef(browserAudioLimits(runtime));
   const browserMetrics=useRef({captured_pcm_bytes:0,rejected_pcm_bytes:0,buffered_audio_ms_estimated:0});
   const [browserBufferMs,setBrowserBufferMs]=useState(0);
@@ -78,6 +78,8 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
     lastGap = useRef<string | null>(null);
   saved.current = onSaved;
   recover.current = onRecovery;
+  const authenticationExpired = useRef(onAuthenticationExpired);
+  authenticationExpired.current = onAuthenticationExpired;
   const stop = useCallback((reason?: string) => {
     generation.current++;
     flushGeneration.current = null;
@@ -225,6 +227,10 @@ export function useLive(session: Session, onSaved: () => void, audioOptions: Aud
           return;
         }
         if (e.session_id && e.session_id !== session.id) return;
+        if (e.type === "authentication.expired") {
+          authenticationExpired.current?.();
+          return;
+        }
         if (e.type === "connection.pong") {
           if (missingThrough.current > sequence.current) recover.current?.();
           return;

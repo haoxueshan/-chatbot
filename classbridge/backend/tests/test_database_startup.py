@@ -75,7 +75,7 @@ def test_fresh_and_repeat_start(sqlite_file):
     with pytest.raises(DatabaseStartupError, match='数据库不存在'):
         maintain_sqlite(engine, 'upgrade')
     assert not path.exists()
-    assert require_database(engine, initialize=True).heads == ('0006',)
+    assert require_database(engine, initialize=True).heads == ('0007',)
     assert require_database(engine, initialize=True).state == 'current'
     assert maintain_sqlite(engine, 'upgrade')[1] is None
     assert not (path.parent / 'backups').exists()
@@ -90,10 +90,10 @@ def test_offline_upgrade_keeps_all_evidence_and_checks_language_uniqueness(sqlit
     with pytest.raises(DatabaseStartupError) as rejected:
         require_database(engine, initialize=True)
     message = str(rejected.value)
-    assert '0005' in message and '0006' in message and 'sessions.target_languages' in message
+    assert '0005' in message and '0007' in message and 'sessions.target_languages' in message
     assert not (path.parent / 'backups').exists()
     upgraded, backup = maintain_sqlite(engine, 'upgrade')
-    assert upgraded.heads == ('0006',) and backup.is_file()
+    assert upgraded.heads == ('0007',) and backup.is_file()
     with closing(sqlite3.connect(backup)) as saved:
         assert saved.execute('PRAGMA integrity_check').fetchone() == ('ok',)
         assert saved.execute('SELECT version_num FROM alembic_version').fetchone() == ('0005',)
@@ -119,14 +119,14 @@ def test_offline_upgrade_keeps_all_evidence_and_checks_language_uniqueness(sqlit
 def test_unversioned_create_all_schema_requires_explicit_adoption(sqlite_file):
     path, engine = sqlite_file
     Base.metadata.create_all(engine)
-    assert database_status(engine, identify_legacy=True).match == '0006'
+    assert database_status(engine, identify_legacy=True).match == '0007'
     assert database_status(engine).state == 'unversioned'
     with pytest.raises(DatabaseStartupError, match='unversioned'):
         require_database(engine, initialize=True)
     with pytest.raises(DatabaseStartupError, match='unversioned'):
         maintain_sqlite(engine, 'upgrade')
     adopted, backup = maintain_sqlite(engine, 'adopt')
-    assert adopted.heads == ('0006',) and backup.is_file()
+    assert adopted.heads == ('0007',) and backup.is_file()
     with closing(sqlite3.connect(backup)) as previous:
         assert previous.execute("SELECT name FROM sqlite_schema WHERE name='alembic_version'").fetchone() is None
 
@@ -144,14 +144,14 @@ def test_direct_launch_reports_only_the_missing_upgrade_for_a_supported_orm_vari
     process = subprocess.run([sys.executable, str(ROOT / 'main.py')], cwd=path.parent, env=env,
                              capture_output=True, encoding='utf-8', timeout=20)
     assert process.returncode == 1
-    assert '当前数据库版本：0005，程序要求版本：0006' in process.stderr
+    assert '当前数据库版本：0005，程序要求版本：0007' in process.stderr
     assert '缺少字段：sessions.target_languages' in process.stderr
     assert '唯一约束不一致：translations' in process.stderr
     for misleading in ('Traceback', 'Started server process', 'asr_profiles', 'citations.position'):
         assert misleading not in process.stderr + process.stdout
     assert database_status(engine).heads == ('0005',)
     status, backup = maintain_sqlite(engine, 'upgrade')
-    assert status.heads == ('0006',) and backup.is_file()
+    assert status.heads == ('0007',) and backup.is_file()
 
 
 def test_unversioned_0005_must_be_adopted_before_upgrade(sqlite_file):

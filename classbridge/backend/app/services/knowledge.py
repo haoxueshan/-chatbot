@@ -23,6 +23,7 @@ from app.services.rag_answering import (
     clipped, consolidate_summary, grouped_prompt, model_object, prompt_sources, question_intent, spread, summary_plan,
 )
 from app.services.storage import get_storage
+from app.services.accounts import ACCEPT_RESULTS, business_access, lock_account, require_business_lock
 from app.schemas.stages import stage_text
 
 logger = logging.getLogger(__name__)
@@ -75,7 +76,10 @@ async def index_segment(db, segment_id):
     embedding = demo_vector(segment.text) if segment.mode == "demo" else (await AliyunProvider().embeddings([segment.text]))[0]
     # Recheck after external work, so deletion cannot resurrect a source.
     session_id = session.id
+    user_id = session.user_id
     db.expire_all()
+    if not lock_account(db, user_id, statuses=ACCEPT_RESULTS):
+        return {"skipped": "account_deleting"}
     from app.services.events import lock_transcript_session
     session = lock_transcript_session(db, session_id)
     segment = db.get(SegmentRevision, segment_id)
@@ -98,7 +102,7 @@ async def process_document(db, document_id, mode="demo"):
     if document.status in ("ready", "ready_keyword"):
         return {"document_id": document.id, "status": document.status}
     document.status = "parsing"
-    name=document.name;storage_key=document.storage_key
+    name=document.name;storage_key=document.storage_key;user_id=document.user_id
     db.commit()  # Release the write lock before parsing or waiting on a model.
     data=await asyncio.to_thread(get_storage().read, storage_key)
     parsed = await asyncio.to_thread(parse_document, name, data)
@@ -108,6 +112,8 @@ async def process_document(db, document_id, mode="demo"):
     texts = [chunk.page_content for chunk in parsed.chunks]
     embeddings = [demo_vector(text) for text in texts] if mode == "demo" else await AliyunProvider().embeddings(texts)
     db.expire_all()
+    if not lock_account(db, user_id, statuses=ACCEPT_RESULTS):
+        return {"skipped": "account_deleting"}
     document = db.get(Document, document_id)
     if document is None:
         return {"skipped": "document_deleted"}
@@ -174,8 +180,11 @@ async def summarize(db, session_id, user_id=None):
             clean[field].append(entry)
     # Keep revision identities before expiring ORM objects that a reset may delete.
     ids = [row.id for row in rows]
+    owner_id = session.user_id
     from app.services.events import lock_transcript_session
     db.expire_all()
+    if not lock_account(db, owner_id, statuses=ACCEPT_RESULTS):
+        return {"skipped": "account_deleting"}
     current_session = lock_transcript_session(db, session_id)
     if not current_session:
         return {"skipped": "session_deleted"}
@@ -272,7 +281,11 @@ async def retrieve(db, user_id, question, scope, session_id, document_ids, mode,
     question_terms = terms(question)
     query_terms = sorted(question_terms, key=lambda item: (-len(item), item))[:20]
     keyword_rows = db.scalars(base.where(or_(*[Chunk.text.ilike("%" + token.replace("%", "").replace("_", "") + "%") for token in query_terms])).limit(100)).all() if query_terms else []
-    qvector = demo_vector(question) if mode == "demo" else (await AliyunProvider().embeddings([question]))[0]
+    if mode == "real":
+        require_model_access(db, user_id)
+        qvector = (await AliyunProvider().embeddings([question]))[0]
+    else:
+        qvector = demo_vector(question)
     if db.bind.dialect.name == "postgresql":
         distance = cast(Chunk.embedding, Vector(1024)).cosine_distance(qvector)
         vector_query = base.where(Chunk.embedding.is_not(None), Chunk.metadata_json["embedding_mode"].as_string() == mode)
@@ -321,6 +334,7 @@ async def retrieve(db, user_id, question, scope, session_id, document_ids, mode,
     db.expire_all()
     chosen = [item for item in chosen if validate_candidate(db, user_id, item, require_current=True)]
     if mode == "real" and chosen:
+        require_model_access(db, user_id)
         rank = await AliyunProvider().rerank(question, [item["quote"] for item in chosen], top_n=8)
         chosen = [chosen[index] for index, _ in rank]
     return chosen[:8]
@@ -330,6 +344,11 @@ def _authorized_session(db, user_id, session_id, mode):
     return db.scalar(select(Session.id).where(
         Session.id == session_id, Session.user_id == user_id, Session.mode == mode,
     ))
+
+
+def require_model_access(db, user_id):
+    if not business_access(db, user_id):
+        raise ProviderError('account_unavailable', '账户当前不可发起模型请求。')
 
 
 def _verify_summary_snapshot(db, user_id, session_id, mode, originals):
@@ -441,6 +460,7 @@ async def answer_question(db, user_id, question, scope, session_id=None, documen
     provider = AliyunProvider() if mode == "real" else None
 
     async def generate(payload, system):
+        require_model_access(db, user_id)
         prompt = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         started = perf_counter()
         metrics["generation_calls"] += 1
@@ -554,6 +574,7 @@ async def answer_question(db, user_id, question, scope, session_id=None, documen
             answer = text
 
     # Revalidate all evidence used to produce summary notes, even uncited blocks.
+    require_business_lock(db, user_id)
     if overview and originals:
         recheck_overview()
     else:

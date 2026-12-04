@@ -3,13 +3,13 @@ import copy
 import uuid
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import update
 from app.config import settings
-from app.models import User, Session, ASRProfile
+from app.models import Session, ASRProfile
 from app.providers.errors import ProviderError
 from app.providers.asr.registry import get_provider
 from app.providers.asr.factory import create_asr_provider
 from app.services.asr_options import asr_language_hints
+from app.services.accounts import require_business_lock as lock_owner
 
 
 class ProfileInput(BaseModel):
@@ -37,11 +37,6 @@ class ProfilePatch(BaseModel):
 
 
 FIELDS=tuple(ProfileInput.model_fields)
-
-
-def lock_owner(db,user_id):
-    # Row write lock on PG, writer serialization on SQLite; no settings changes.
-    db.execute(update(User).where(User.id==user_id).values(settings=User.settings).execution_options(synchronize_session=False))
 
 
 def bootstrap(db,user):

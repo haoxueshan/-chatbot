@@ -160,7 +160,7 @@ def _sqlite_differences(actual, expected):
 def _sqlite_matches(actual, expected, revision):
     if actual == expected:
         return True
-    if revision not in ('0004', '0005', '0006'):
+    if revision not in ('0004', '0005', '0006', '0007'):
         return False
     # Frozen variants produced by the historical ORM's create_all(). All
     # other columns, types, defaults, keys and indexes must still match.

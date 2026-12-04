@@ -14,6 +14,7 @@ import { foldersZh, foldersEn, foldersKo } from "./folders";
 import { homeZh, homeEn, homeKo } from "./home";
 import { newSessionZh, newSessionEn, newSessionKo } from "./newSession";
 import { chatZh, chatEn, chatKo } from "./chat";
+import { accountsZh, accountsEn, accountsKo } from "./accounts";
 
 export type UILanguage = "zh-CN" | "en" | "ko";
 export const uiLanguages = {
@@ -35,6 +36,7 @@ export function storeLanguage(language: UILanguage) {
   try { localStorage.setItem(storageKey, language); } catch { /* Storage is optional. */ }
 }
 export const zhCN = {
+  ...accountsZh,
   ...sessionExtraZh,
   ...sessionDetailsZh,
   ...settingsHelpZh,
@@ -70,7 +72,6 @@ export const zhCN = {
   "auth.busy": "正在登录…",
   "auth.submit": "进入工作台",
   "auth.failed": "登录失败，请检查账号、密码和网络连接。",
-  "auth.registration": "仅限已创建的私人账户。管理员需在服务器初始化；公开注册已关闭。",
   "auth.demo": "首次体验？登录后创建「模拟演示」会话即可，演示不调用付费 API。",
   "common.title": "ClassBridge · 语音理解工作台",
   "common.error": "操作失败，请重试。",
@@ -112,6 +113,7 @@ export const zhCN = {
 export type TranslationKey = keyof typeof zhCN;
 type Locale = Record<TranslationKey, string>;
 export const en: Locale = {
+  ...accountsEn,
   ...sessionExtraEn,
   ...sessionDetailsEn,
   ...settingsHelpEn,
@@ -147,7 +149,6 @@ export const en: Locale = {
   "auth.busy": "Signing in…",
   "auth.submit": "Open Workspace",
   "auth.failed": "Sign-in failed. Check your credentials and network connection.",
-  "auth.registration": "Existing private accounts only. An administrator must initialize accounts on the server. Public registration is disabled.",
   "auth.demo": "New here? Create a demo session after signing in. Demos do not call paid APIs.",
   "common.title": "ClassBridge · Speech Workspace",
   "common.error": "Something went wrong. Please try again.",
@@ -187,6 +188,7 @@ export const en: Locale = {
   "sessions.count_one": "{count} session",
 };
 export const ko: Locale = {
+  ...accountsKo,
   ...sessionExtraKo,
   ...sessionDetailsKo,
   ...settingsHelpKo,
@@ -222,7 +224,6 @@ export const ko: Locale = {
   "auth.busy": "로그인 중…",
   "auth.submit": "작업 공간 열기",
   "auth.failed": "로그인하지 못했습니다. 계정 정보와 네트워크 연결을 확인해 주세요.",
-  "auth.registration": "기존 개인 계정만 사용할 수 있습니다. 관리자가 서버에서 계정을 초기화해야 합니다. 공개 회원가입은 지원하지 않습니다.",
   "auth.demo": "처음 사용하시나요? 로그인 후 데모 세션을 만들어 보세요. 데모는 유료 API를 호출하지 않습니다.",
   "common.title": "ClassBridge · 음성 이해 작업 공간",
   "common.error": "작업에 실패했습니다. 다시 시도해 주세요.",

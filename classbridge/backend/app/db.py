@@ -3,7 +3,7 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 from app.config import settings
 
 Base = declarative_base()
-engine = create_engine(settings.database_url, pool_pre_ping=True,
+engine = create_engine(settings.database_url, pool_pre_ping=True, hide_parameters=True,
                        connect_args={'check_same_thread': False} if settings.database_url.startswith('sqlite') else {})
 if settings.database_url.startswith('sqlite'):
     @event.listens_for(engine, 'connect')

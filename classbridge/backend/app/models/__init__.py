@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import Column, String, Integer, Boolean, DateTime, Text, JSON, ForeignKey, UniqueConstraint, Index
+from sqlalchemy import Column, String, Integer, Boolean, DateTime, Text, JSON, ForeignKey, UniqueConstraint, Index, false
 from pgvector.sqlalchemy import Vector
 from app.db import Base
 
@@ -17,6 +17,56 @@ class User(Base):
     password_hash = Column(Text, nullable=False)
     settings = Column(JSON, nullable=False, default=dict)
     created_at = Column(DateTime(timezone=True), default=now, nullable=False)
+    status = Column(String(20), default='active', server_default='active', nullable=False)
+    must_change_password = Column(Boolean, default=False, server_default=false(), nullable=False)
+    last_login_at = Column(DateTime(timezone=True))
+    updated_at = Column(DateTime(timezone=True), default=now, onupdate=now)
+
+
+class Administrator(Base):
+    __tablename__ = 'administrators'
+    id = idcol()
+    username = Column(String(100), nullable=False, unique=True)
+    password_hash = Column(Text, nullable=False)
+    is_active = Column(Boolean, default=True, nullable=False)
+    last_login_at = Column(DateTime(timezone=True))
+    created_at = Column(DateTime(timezone=True), default=now, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=now, onupdate=now, nullable=False)
+
+
+class AdminLoginSession(Base):
+    __tablename__ = 'admin_login_sessions'
+    id = idcol()
+    administrator_id = Column(String(36), ForeignKey('administrators.id', ondelete='CASCADE'), index=True, nullable=False)
+    token_hash = Column(String(64), unique=True, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=now, nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+
+
+class AdminAuditLog(Base):
+    __tablename__ = 'admin_audit_logs'
+    id = idcol()
+    actor_admin_id = Column(String(36), nullable=False)
+    target_user_id = Column(String(36), index=True, nullable=False)
+    action = Column(String(40), nullable=False)
+    result = Column(String(20), nullable=False)
+    metadata_json = Column(JSON, default=dict, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=now, index=True, nullable=False)
+
+
+class UserDeletionJob(Base):
+    __tablename__ = 'user_deletion_jobs'
+    id = idcol()
+    target_user_id = Column(String(36), unique=True, nullable=False)
+    requested_by_admin_id = Column(String(36), nullable=False)
+    status = Column(String(20), default='pending', index=True, nullable=False)
+    phase = Column(String(30), default='waiting_activity', nullable=False)
+    cleanup_manifest = Column(JSON, default=dict, nullable=False)
+    attempts = Column(Integer, default=0, nullable=False)
+    error = Column(String(80))
+    created_at = Column(DateTime(timezone=True), default=now, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=now, onupdate=now, nullable=False)
+    completed_at = Column(DateTime(timezone=True))
 
 
 class LoginSession(Base):

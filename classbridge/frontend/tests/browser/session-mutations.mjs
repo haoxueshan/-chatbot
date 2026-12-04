@@ -378,6 +378,7 @@ try {
     await page.goto(`${origin}/#home`);
     await started;
     await page.locator('.session-row[title="Previous account data"]').waitFor();
+    await page.getByRole('button', {name: '账户菜单'}).click();
     await page.getByRole('button', {name: '退出登录'}).click();
     await page.getByLabel('用户名').fill('mock-user');
     await page.getByLabel('密码').fill('mock-password');

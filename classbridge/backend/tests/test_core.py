@@ -39,6 +39,7 @@ def factory(tmp_path,monkeypatch):
     monkeypatch.setattr(settings,'dashscope_workspace_id','')
     monkeypatch.setattr(settings,'environment','development')
     monkeypatch.setattr(settings,'cookie_secure',False)
+    monkeypatch.setattr(settings,'registration_enabled',False)
     def db_dependency():
         with factory() as db:yield db
     app.dependency_overrides[get_db]=db_dependency
@@ -125,7 +126,7 @@ def test_auth_origin_private_and_real_no_fallback(client,factory):
     assert client.delete('/api/sessions/private').status_code==404
     assert client.post('/api/auth/logout').status_code==200
     assert client.get('/api/sessions').status_code==401
-    assert client.post('/api/auth/register',json={}).status_code==404
+    assert client.post('/api/auth/register',json={}).status_code==403
 
 
 def test_websocket_heartbeat_does_not_change_session_or_create_events(client,factory):

@@ -8,7 +8,7 @@ import {
   ChevronRight,
   FileText,
   Home,
-  LogOut,
+  CircleUserRound,
   Moon,
   Plus,
   Settings,
@@ -230,7 +230,7 @@ export function Titlebar({
   title,
   dark,
   toggle,
-  logout,
+  openAccount,
   disabled,
   online,
   username,
@@ -242,7 +242,7 @@ export function Titlebar({
   title: string;
   dark: boolean;
   toggle: () => void;
-  logout: () => void;
+  openAccount: () => void;
   disabled: boolean;
   online: boolean;
   username: string;
@@ -307,12 +307,12 @@ export function Titlebar({
         <Button
           variant="ghost"
           size="icon"
-          title={t("navigation.logout")}
-          aria-label={t("navigation.logout")}
-          onClick={logout}
+          title={t("account.menu")}
+          aria-label={t("account.menu")}
+          onClick={openAccount}
           disabled={disabled}
         >
-          <LogOut size={18} />
+          <CircleUserRound size={18} />
         </Button>
       </div>
     </header>

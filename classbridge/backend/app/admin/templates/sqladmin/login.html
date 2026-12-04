@@ -1,0 +1,17 @@
+{% extends "sqladmin/base.html" %}
+{% block body %}
+<main class="container d-flex align-items-center justify-content-center min-vh-100">
+  <form class="card card-md w-100" style="max-width: 26rem" method="post" action="{{ url_for('admin:login') }}">
+    <div class="card-body">
+      <h1 class="card-title">登录 ClassBridge Admin</h1>
+      <input type="hidden" name="csrf" value="{{ csrf_token(request) }}">
+      <label class="form-label" for="admin-name">管理员用户名</label>
+      <input class="form-control mb-3" id="admin-name" name="username" autocomplete="username" maxlength="100" required>
+      <label class="form-label" for="admin-password">管理员密码</label>
+      <input class="form-control mb-3" id="admin-password" name="password" type="password" autocomplete="current-password" maxlength="200" required>
+      {% if error %}<p class="text-danger" role="alert">管理员用户名或密码错误</p>{% endif %}
+      <button type="submit" class="btn btn-primary w-100">登录</button>
+    </div>
+  </form>
+</main>
+{% endblock %}

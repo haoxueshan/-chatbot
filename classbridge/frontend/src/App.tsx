@@ -3,6 +3,7 @@ import { sessionTargetLanguages, type TargetLanguage } from "./lib/translationLa
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { LoaderCircle, WifiOff } from "lucide-react";
 import { Login } from "./components/Login";
+import { AccountSettings } from "./components/AccountSettings";
 import { ResponsiveSidebar, Titlebar, Toast } from "./components/Shell";
 import { Home, NewSession } from "./components/Home";
 import { SessionView } from "./components/SessionView";
@@ -11,6 +12,7 @@ import { ApiError, post, request, requestWithTimeout } from "./lib/api";
 import type { Mode, Page, Preferences, Session, SessionFolder, User } from "./lib/types";
 import { FolderManager } from "./components/SessionFolders";
 import { I18nProvider, useI18n } from "./i18n/I18nProvider";
+import type { TranslationKey } from "./i18n";
 
 const loadLibrary = () => import("./components/Library").then(module => module.Library);
 const loadSettings = () => import("./components/Settings").then(module => module.Settings);
@@ -38,7 +40,7 @@ export default function App() {
     void pending.then(release, release);
     return pending;
   }, [user?.id]);
-  return <I18nProvider userId={user?.id} loadPreferences={loadPreferences}>
+  return <I18nProvider userId={user?.must_change_password ? undefined : user?.id} loadPreferences={loadPreferences}>
     <Workspace user={user} setUser={setUser} loadPreferences={loadPreferences}/>
   </I18nProvider>;
 }
@@ -63,6 +65,7 @@ function Workspace({ user, setUser, loadPreferences }: {
     }),
     [online, setOnline] = useState(navigator.onLine);
   const [folders, setFolders] = useState<SessionFolder[]>([]);
+  const [accountOpen, setAccountOpen] = useState(false);
   const [folder, setFolder] = useState("");
   const [folderManager, setFolderManager] = useState(false);
   const [moving, setMoving] = useState(false);
@@ -300,7 +303,7 @@ function Workspace({ user, setUser, loadPreferences }: {
     return () => { disposed = true; };
   }, [notify]);
   useEffect(() => {
-    if (!user) {
+    if (!user || user.must_change_password) {
       routeRef.current = false;
       return;
     }
@@ -320,7 +323,7 @@ function Workspace({ user, setUser, loadPreferences }: {
     return () => { cancelled = true; };
   }, [user, loadNavigation, loadFolders, loadPreferences, notify, openSession]);
   useEffect(() => {
-    if (!user || page !== "home" || loading) return;
+    if (!user || user.must_change_password || page !== "home" || loading) return;
     const key = sessionListQuery(filters, search, folder).toString();
     const timer = setTimeout(() => {
       if (pendingListKey.current === key) return;
@@ -370,7 +373,7 @@ function Workspace({ user, setUser, loadPreferences }: {
     };
   }, []);
   useEffect(() => {
-    if (!user) return;
+    if (!user || user.must_change_password) return;
     const handle = () => {
       if (activeRef.current) {
         if (current.current)
@@ -426,41 +429,48 @@ function Workspace({ user, setUser, loadPreferences }: {
     void syncWorkspace({ list: false, folders: true });
     await openSession(result.id);
   };
+  const endAccount = (message?: TranslationKey) => {
+    accountVersion.current++;
+    navigationVersion.current++;
+    listVersion.current++;
+    navigationListVersion.current++;
+    listRequest.current?.abort();
+    pendingListKey.current = undefined;
+    folderVersion.current++;
+    opening.current?.controller.abort();
+    opening.current = undefined;
+    deleting.current.clear();
+    managing.current.clear();
+    current.current = null;
+    loadedList.current = { key: "", size: 0 };
+    invalidList.current = false;
+    setSyncFailed([]);
+    setToast(message ? t(message) : "");
+    setNewKind(null);
+    setLoading(false);
+    setMoving(false);
+    setFilters(initialSessionFilters);
+    setUser(null);
+    setActive(false);
+    setAccountOpen(false);
+    setNavigationOpen(false);
+    setPreferences(defaultPreferences);
+    setFolders([]);
+    setFolder("");
+    setSearch("");
+    setFolderManager(false);
+    setSession(null);
+    setSessions([]);
+    setNavigation({ recent: [], pinned: [] });
+    setSummary(null);
+    setPage("home");
+    location.hash = "home";
+  };
   const logout = async () => {
     if (activeRef.current) return;
     try {
       await post("/auth/logout");
-      accountVersion.current++;
-      navigationVersion.current++;
-      listVersion.current++;
-      navigationListVersion.current++;
-      listRequest.current?.abort();
-      pendingListKey.current = undefined;
-      folderVersion.current++;
-      opening.current?.controller.abort();
-      opening.current = undefined;
-      deleting.current.clear();
-      managing.current.clear();
-      current.current = null;
-      loadedList.current = { key: "", size: 0 };
-      invalidList.current = false;
-      setSyncFailed([]);
-      setToast("");
-      setNewKind(null);
-      setLoading(false);
-      setMoving(false);
-      setFilters(initialSessionFilters);
-      setUser(null);
-      setFolders([]);
-      setFolder("");
-      setSearch("");
-      setFolderManager(false);
-      setSession(null);
-      setSessions([]);
-      setNavigation({ recent: [], pinned: [] });
-      setSummary(null);
-      setPage("home");
-      location.hash = "home";
+      endAccount();
     } catch (e) {
       notify(e instanceof Error ? e.message : "退出失败");
     }
@@ -658,6 +668,11 @@ function Workspace({ user, setUser, loadPreferences }: {
         <Toast message={toast} close={() => setToast("")} />
       </>
     );
+  if (user.must_change_password)
+    return <>
+      <AccountSettings user={user} close={() => {}} logout={() => void logout()} onSignedOut={endAccount} />
+      <Toast message={toast} close={() => setToast("")} />
+    </>;
   return (
     <div className="app-shell">
       <ResponsiveSidebar
@@ -710,7 +725,7 @@ function Workspace({ user, setUser, loadPreferences }: {
             setPreferences(next);
             void savePreferences(next).catch((e) => notify(e.message));
           }}
-          logout={() => void logout()}
+          openAccount={() => setAccountOpen(true)}
           disabled={active}
         />
         {!online && (
@@ -781,6 +796,7 @@ function Workspace({ user, setUser, loadPreferences }: {
                 } : current);
               }}
               onActivity={onActivity}
+              onAuthenticationExpired={() => endAccount("account.expired")}
               refresh={refresh}
               refreshStatus={refreshStatus}
               back={() => navigate("home")}
@@ -854,6 +870,8 @@ function Workspace({ user, setUser, loadPreferences }: {
           retention={preferences.audio_retention_days}
         />
       )}
+      {accountOpen && <AccountSettings user={user} close={() => setAccountOpen(false)}
+        logout={() => void logout()} onSignedOut={endAccount} />}
       <Toast message={toast} close={() => setToast("")} />
       {syncFailed.length > 0 && <div className="workspace-sync" role="status">
         {t("workspace.syncFailed")}{" "}

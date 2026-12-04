@@ -1,0 +1,9 @@
+{% extends "sqladmin_original/details.html" %}
+{% block action_buttons_bottom %}
+{{ super() }}
+{% if model.status == 'failed' %}
+<a class="btn btn-secondary mt-3" href="{{ url_for('admin:account_operation', target=model.id, action='retry') }}">重试清理</a>
+{% elif model.status in ['pending', 'running'] %}
+<p class="mt-3">删除请求已受理。刷新此页可查看当前进度。</p>
+{% endif %}
+{% endblock %}

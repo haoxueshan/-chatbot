@@ -1,0 +1,17 @@
+{% extends "sqladmin_original/details.html" %}
+{% block action_buttons_bottom %}
+{{ super() }}
+{% if model.status in ['active', 'disabled'] %}
+<div class="d-flex flex-wrap gap-2 mt-3" aria-label="账户操作">
+  <a class="btn btn-secondary" href="{{ url_for('admin:account_operation', target=model.id, action='rename') }}">修改用户名</a>
+  {% if model.status == 'active' %}
+  <a class="btn btn-secondary" href="{{ url_for('admin:account_operation', target=model.id, action='disable') }}">禁用账户</a>
+  {% else %}
+  <a class="btn btn-secondary" href="{{ url_for('admin:account_operation', target=model.id, action='enable') }}">启用账户</a>
+  {% endif %}
+  <a class="btn btn-secondary" href="{{ url_for('admin:account_operation', target=model.id, action='reset') }}">重置密码</a>
+  <a class="btn btn-secondary" href="{{ url_for('admin:account_operation', target=model.id, action='revoke') }}">撤销全部登录</a>
+  <a class="btn btn-outline-danger" href="{{ url_for('admin:account_operation', target=model.id, action='delete') }}">预览和删除账户</a>
+</div>
+{% endif %}
+{% endblock %}

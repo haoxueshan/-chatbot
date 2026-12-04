@@ -286,6 +286,29 @@
   padding-left: 10px;
   border-left: 1px solid var(--cb-border);
 }
+.account-required {
+  min-height: 100dvh;
+}
+.account-panel, .account-menu {
+  display: grid;
+  gap: 12px;
+}
+.account-menu label {
+  display: grid;
+  gap: 4px;
+}
+.account-panel > button {
+  justify-self: start;
+}
+.account-details {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 8px 12px;
+}
+.account-details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
 .main-content {
   flex: 1;
   min-height: 0;

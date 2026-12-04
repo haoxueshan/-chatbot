@@ -3,9 +3,9 @@ import unicodedata
 from typing import Annotated
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
-from app.models import SessionFolder, User
+from app.models import SessionFolder
+from app.services.accounts import require_business_lock as lock_owner
 
 MAX_FOLDERS = 100
 
@@ -38,11 +38,6 @@ class BatchFolderSelection(FolderSelection):
         if len(set(value)) != len(value):
             raise ValueError('会话 ID 不得重复')
         return value
-
-
-def lock_owner(db, user_id):
-    db.execute(update(User).where(User.id == user_id).values(settings=User.settings)
-               .execution_options(synchronize_session=False))
 
 
 def owned_folder(db, user_id, folder_id):

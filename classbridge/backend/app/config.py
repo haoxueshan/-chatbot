@@ -31,6 +31,11 @@ class Settings(BaseSettings):
     task_mode: str = 'local'
     secret_key: str = 'development-only-change-before-deployment'
     cookie_secure: bool = False
+    registration_enabled: bool = False
+    admin_enabled: bool = False
+    admin_allowed_origins: str = 'http://127.0.0.1:8000'
+    admin_session_ttl_hours: int = Field(default=8, ge=1, le=24)
+    admin_session_secret: str = Field(default='', repr=False)
     allowed_origins: str = 'http://localhost,http://127.0.0.1,http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000'
     data_dir: str = './data'
     public_base_url: str = 'http://localhost:8000'
@@ -140,6 +145,10 @@ class Settings(BaseSettings):
     @property
     def origins(self):
         return {v.strip().rstrip('/') for v in self.allowed_origins.split(',') if v.strip()}
+
+    @property
+    def admin_origins(self):
+        return {value.strip().rstrip('/') for value in self.admin_allowed_origins.split(',') if value.strip()}
 
 
 @lru_cache

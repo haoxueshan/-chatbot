@@ -61,12 +61,56 @@ async def lifespan(app):
                 with contextlib.suppress(asyncio.CancelledError):await monitor
 
 
+def is_admin_path(path):
+    return path == '/admin' or path.startswith('/admin/')
+
+
+class BoundedAccountBodies:
+    """Bound incoming credentials and admin forms before framework parsing."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (scope['type'] != 'http' or scope['method'] not in ('POST', 'PATCH', 'PUT', 'DELETE')
+            or not (is_admin_path(scope['path']) or scope['path'].startswith('/api/auth/'))):
+            await self.app(scope, receive, send)
+            return
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message['type'] == 'http.disconnect':
+                return
+            piece = message.get('body', b'')
+            if len(body) + len(piece) > 8192:
+                response = JSONResponse(status_code=413, content={'detail': {'code': 'body_too_large'}})
+                await response(scope, receive, send)
+                return
+            body.extend(piece)
+            if not message.get('more_body'):
+                break
+
+        body_sent = False
+
+        async def replay():
+            nonlocal body_sent
+            if not body_sent:
+                body_sent = True
+                return {'type': 'http.request', 'body': bytes(body), 'more_body': False}
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+
 app=FastAPI(title=settings.app_name,version='1.0.0',lifespan=lifespan,docs_url='/api/docs',openapi_url='/api/openapi.json')
+app.add_middleware(BoundedAccountBodies)
 windows=defaultdict(deque)
 
 
 @app.exception_handler(RequestValidationError)
 async def safe_asr_validation(request,exc):
+    if request.url.path.startswith('/api/auth/'):
+        return JSONResponse(status_code=422,content={'detail':{'code':'invalid_auth_input','message':'账户表单内容无效'}})
     if request.url.path.startswith('/api/asr/'):
         # Do not reflect a secret mistakenly pasted into an unknown model field.
         return JSONResponse(status_code=422,content={'detail':{'code':'invalid_asr_profile','message':'模型字段无效；不接受密钥正文、URL 或未知字段。'}})
@@ -76,32 +120,48 @@ async def safe_asr_validation(request,exc):
 from app.providers.errors import ProviderError
 @app.exception_handler(ProviderError)
 async def provider_error_handler(request,exc):
-    status=409 if exc.code=='asr_profile_disabled' else (503 if exc.code in ('missing_api_key','missing_workspace','invalid_endpoint','region_mismatch','model_permission','model_unavailable','unsupported_asr_provider') else (429 if exc.code=='rate_limited' else 502))
+    status=403 if exc.code=='account_unavailable' else (409 if exc.code=='asr_profile_disabled' else (503 if exc.code in ('missing_api_key','missing_workspace','invalid_endpoint','region_mismatch','model_permission','model_unavailable','unsupported_asr_provider') else (429 if exc.code=='rate_limited' else 502)))
     return JSONResponse(status_code=status,content={'detail':{'code':exc.code,'message':exc.message}})
 
 
 @app.middleware('http')
 async def security(request:Request,call_next):
-    origin=request.headers.get('origin')
-    if request.method in ('POST','PATCH','PUT','DELETE'):
-        if origin not in settings.origins:
-            return JSONResponse(status_code=403,content={'detail':{'code':'origin_forbidden','message':'请求来源不受信任'}})
-    if request.url.path.startswith('/api/') and request.url.path!='/api/health':
-        category='login' if request.url.path=='/api/auth/login' else ('model' if request.url.path.endswith(('/chat','/validate')) else 'api')
-        key=(request.client.host if request.client else 'unknown',category)
-        stamp=time.monotonic();queue=windows[key]
-        while queue and queue[0]<stamp-60:queue.popleft()
-        limit={'login':10,'model':20,'api':240}[category]
-        if len(queue)>=limit:return JSONResponse(status_code=429,content={'detail':{'code':'rate_limited','message':'请求过于频繁，请稍后再试'}},headers={'Retry-After':'60'})
-        queue.append(stamp)
-        if len(windows)>10000:
-            for stale in [k for k,v in windows.items() if not v or v[-1]<stamp-60]:windows.pop(stale,None)
-    response=await call_next(request)
+    response = await secured_request(request, call_next)
     response.headers['X-Content-Type-Options']='nosniff'
     response.headers['Referrer-Policy']='same-origin'
     response.headers['Cache-Control']='no-store'
     response.headers['X-Frame-Options']='DENY'
     return response
+
+
+async def secured_request(request, call_next):
+    path = request.url.path
+    management = is_admin_path(path)
+    modifying = request.method in ('POST','PATCH','PUT','DELETE')
+    if modifying:
+        origins = settings.admin_origins if management else settings.origins
+        supplied_origins = request.headers.getlist('origin')
+        if len(supplied_origins) != 1 or supplied_origins[0] not in origins:
+            return JSONResponse(status_code=403,content={'detail':{'code':'origin_forbidden','message':'请求来源不受信任'}})
+    category = None
+    if management and modifying:
+        category = 'admin_login' if path == '/admin/login' else 'admin_write'
+    elif path.startswith('/api/') and path != '/api/health':
+        category = {'/api/auth/login':'login','/api/auth/register':'register',
+                    '/api/auth/change-password':'password'}.get(path)
+        category = category or ('model' if path.endswith(('/chat','/validate')) else 'api')
+    if category:
+        key=(request.client.host if request.client else 'unknown',category)
+        stamp=time.monotonic();queue=windows[key]
+        while queue and queue[0]<stamp-60:queue.popleft()
+        limit={'login':10,'register':6,'password':10,'admin_login':8,'admin_write':20,'model':20,'api':240}[category]
+        if len(queue)>=limit:return JSONResponse(status_code=429,content={'detail':{'code':'rate_limited','message':'请求过于频繁，请稍后再试'}},headers={'Retry-After':'60'})
+        queue.append(stamp)
+        if len(windows)>10000:
+            for stale in [k for k,v in windows.items() if not v or v[-1]<stamp-60]:windows.pop(stale,None)
+    if request.method == 'POST' and path == '/api/auth/register' and not settings.registration_enabled:
+        return JSONResponse(status_code=403, content={'detail': {'code': 'registration_disabled', 'message': '注册未开放'}})
+    return await call_next(request)
 
 
 @app.get('/api/health',tags=['Operations'])
@@ -124,3 +184,7 @@ try:
     app.include_router(knowledge_router)
 except ModuleNotFoundError as exc:
     if exc.name!='app.api.knowledge':raise
+
+if settings.admin_enabled:
+    from app.admin.application import mount_admin
+    mount_admin(app)
