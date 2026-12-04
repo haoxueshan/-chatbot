@@ -134,6 +134,7 @@ export interface Session {
   cleared_seq?: number | null;
   speaker_names?: Record<string, string>;
   tasks?: { id: string; kind: string; status: string; error?: string }[];
+  has_pending_tasks?: boolean;
   gaps?: BridgeEvent[];
   capture_diagnostic_event?: BridgeEvent | null;
   capture_diagnostic_history?: BridgeEvent[];

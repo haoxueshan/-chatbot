@@ -2,6 +2,7 @@ export class ApiError extends Error {
   constructor(
     public status: number,
     message: string,
+    public code?: string,
   ) {
     super(message);
   }
@@ -20,8 +21,10 @@ export async function request<T>(
   });
   if (!res.ok) {
     let detail = "请求失败";
+    let code: string | undefined;
     try {
       const body = await res.json();
+      code = body.detail?.code;
       detail =
         typeof body.detail === "string"
           ? body.detail
@@ -31,7 +34,7 @@ export async function request<T>(
     } catch {
       detail = await res.text().catch(() => res.statusText);
     }
-    throw new ApiError(res.status, detail || `HTTP ${res.status}`);
+    throw new ApiError(res.status, detail || `HTTP ${res.status}`, code);
   }
   if (res.status === 204) return undefined as T;
   return await res.json();
@@ -41,6 +44,16 @@ export const post = <T>(path: string, body?: unknown) =>
     method: "POST",
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+
+export async function requestWithTimeout<T>(path: string, init: RequestInit = {}, timeoutMs = 15_000): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await request<T>(path, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 export const formatTime = (ms = 0) =>
   `${Math.floor(ms / 60000)
     .toString()

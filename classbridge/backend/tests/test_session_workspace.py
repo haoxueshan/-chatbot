@@ -1,14 +1,177 @@
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import asyncio
+import threading
 import json
 
 import pytest
 
 from sqlalchemy import event, insert
 
-from app.models import ProcessingTask, RecognitionStream, SegmentRevision, Session, Stage, Translation, User
+from app.models import Chat, Citation, ProcessingTask, RecognitionStream, SegmentRevision, Session, Stage, Translation, User
 from app.services.translation_languages import LANGUAGES
 from test_core import client, factory, seed
+
+
+def test_search_matches_current_source_and_translation(client, factory):
+    with factory() as db:
+        seed(db)
+        for index in (1, 2):
+            source = SegmentRevision(id=f'r{index}', session_id='lesson', stream_id='stream',
+                                     sentence_id='shared', source_revision=index, start_ms=0, end_ms=1000,
+                                     text=f'source-{index}', mode='demo')
+            db.add(source)
+            db.flush()
+            db.add(Translation(segment_id=source.id, source_revision=index, translation_revision=1,
+                               text=f'translated-{index}', mode='demo', target_language='zh-CN'))
+        db.add(Translation(segment_id='r2', source_revision=2, translation_revision=2,
+                           text='latest translation', mode='demo', target_language='zh-CN'))
+        db.commit()
+    for term in ('source-1', 'translated-1', 'translated-2'):
+        assert workspace(client, q=term)['total'] == 0
+    for term in ('source-2', 'latest translation'):
+        assert workspace(client, q=term)['total'] == 1
+
+
+@pytest.mark.parametrize('offset', ['+00:00', '+08:00', '+09:00'])
+def test_workspace_dates_serialize_as_utc_and_filter_local_midnight(client, factory, offset):
+    start = datetime.fromisoformat('2026-12-01T00:00:00' + offset)
+    with factory() as db:
+        for id, date in [('inside', start), ('outside', start - timedelta(seconds=1))]:
+            db.add(Session(id=id, user_id='alice', title=id, mode='demo', created_at=date.astimezone(timezone.utc)))
+        db.commit()
+    rows = workspace(client, created_from=start.isoformat(), created_before=(start + timedelta(days=1)).isoformat())['items']
+    assert [row['id'] for row in rows] == ['inside']
+    assert datetime.fromisoformat(rows[0]['created_at']) == start
+
+
+@pytest.mark.parametrize('suffix', ['', '/segments'])
+def test_removal_preserves_unrelated_questions_and_sessions(client, factory, suffix):
+    with factory() as db:
+        seed(db)
+        seed(db, session_id='other', stream_id='other-stream')
+        for id in ('referencing', 'unrelated'):
+            db.add(Chat(id=id, session_id='other', user_id='alice', question=id,
+                        answer=id, mode='demo', scope='all'))
+        db.flush()
+        db.add(Citation(chat_id='referencing', session_id='lesson', kind='segment',
+                        sentence_id='example', source_revision=1, quote='original'))
+        db.commit()
+    response = client.delete('/api/sessions/lesson' + suffix)
+    assert response.status_code == 200, response.text
+    with factory() as db:
+        assert db.get(Session, 'other') is not None
+        assert db.get(Chat, 'unrelated') is not None
+        assert db.get(Chat, 'referencing') is None
+    check = client.get('/api/sessions/lesson/exists')
+    assert check.status_code == (200 if suffix else 404)
+    if not suffix:
+        assert check.json()['detail']['code'] == 'not_found'
+
+
+def test_export_cache_changes_on_rename_and_reuses_same_result(client, factory):
+    from app.workers.tasks import execute_task
+    with factory() as db:
+        seed(db)
+    def queue():
+        response = client.post('/api/sessions/lesson/exports', json={'format': 'md'})
+        assert response.status_code == 202, response.text
+        return response.json()['task_id']
+    first = queue()
+    asyncio.run(execute_task(first))
+    assert client.get(f'/api/sessions/lesson/exports/{first}/file').text.startswith('# 课堂')
+    assert client.patch('/api/sessions/lesson', json={'title': 'New export title'}).status_code == 200
+    second = queue()
+    assert second != first and queue() == second
+    asyncio.run(execute_task(second))
+    assert client.get(f'/api/sessions/lesson/exports/{second}/file').text.startswith('# New export title')
+
+
+def test_delete_during_pdf_render_prevents_late_storage_write(client, factory, monkeypatch):
+    from app.services import exporting
+    from app.services.storage import get_storage
+    from app.workers.tasks import execute_task
+    started, finished = threading.Event(), threading.Event()
+    def render(*args):
+        started.set()
+        assert finished.wait(10)
+        return b'%PDF sample'
+    monkeypatch.setattr(exporting, 'render_pdf', render)
+    with factory() as db:
+        seed(db)
+    tid = client.post('/api/sessions/lesson/exports', json={'format': 'pdf'}).json()['task_id']
+    async def race():
+        task = asyncio.create_task(execute_task(tid))
+        try:
+            assert await asyncio.to_thread(started.wait, 10)
+            assert client.delete('/api/sessions/lesson').status_code == 200
+        finally:
+            finished.set()
+            await task
+    asyncio.run(race())
+    with pytest.raises(FileNotFoundError):
+        get_storage().read(f'exports/lesson/{tid}.pdf')
+    with factory() as db:
+        assert db.get(ProcessingTask, tid) is None
+        assert db.query(ProcessingTask).filter_by(kind='cleanup_session_files', status='completed').count() == 1
+
+
+def test_storage_failure_after_deletion_keeps_a_queued_retry(client, factory, monkeypatch):
+    from app.services import storage
+    from app.workers.tasks import execute_task
+    with factory() as db:
+        seed(db)
+    tid = client.post('/api/sessions/lesson/exports', json={'format': 'md'}).json()['task_id']
+    asyncio.run(execute_task(tid))
+    key = f'exports/lesson/{tid}.md'
+    with monkeypatch.context() as patch:
+        def fail_once(self, key):
+            raise OSError('mock storage unavailable')
+        patch.setattr(storage.LocalStorage, 'delete', fail_once)
+        assert client.delete('/api/sessions/lesson').status_code == 200
+    with factory() as db:
+        assert db.get(Session, 'lesson') is None
+        cleanup = db.query(ProcessingTask).filter_by(kind='cleanup_session_files', status='pending').one()
+        cleanup_id = cleanup.id
+    assert storage.get_storage().read(key)
+    asyncio.run(execute_task(cleanup_id))
+    with pytest.raises(FileNotFoundError):
+        storage.get_storage().read(key)
+    with factory() as db:
+        assert db.get(ProcessingTask, cleanup_id).status == 'completed'
+
+
+@pytest.mark.parametrize('suffix', ['', '/segments'])
+def test_late_translation_cannot_restore_removed_content(client, factory, monkeypatch, suffix):
+    from app.services import translation
+    from app.services.events import save_final
+    from app.workers.tasks import execute_task
+    with factory() as db:
+        seed(db, mode='real')
+        save_final(db, 'lesson', 'stream', 'late', 1, 'Late response fixture', 0, 1000)
+        tid = db.query(ProcessingTask).filter_by(kind='translate').one().id
+    calls = []
+    async def race():
+        started, release = asyncio.Event(), asyncio.Event()
+        async def provider(*args, **kwargs):
+            calls.append('translate')
+            started.set()
+            await release.wait()
+            yield '模拟译文'
+        monkeypatch.setattr(translation, 'bounded_translation', provider)
+        task = asyncio.create_task(execute_task(tid))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            assert client.delete('/api/sessions/lesson' + suffix).status_code == 200
+        finally:
+            release.set()
+            await task
+    asyncio.run(race())
+    assert calls == ['translate']
+    with factory() as db:
+        assert db.query(Translation).count() == 0
+        assert db.query(SegmentRevision).filter_by(session_id='lesson').count() == 0
+        assert db.get(ProcessingTask, tid) is None
 
 
 def workspace(client, **query):

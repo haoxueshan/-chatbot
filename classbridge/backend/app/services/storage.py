@@ -22,9 +22,21 @@ class Storage(Protocol):
 def delete_audio_files(asset):
     """Remove both published audio and a retained temporary file after save failure."""
     get_storage().delete(asset.storage_key)
+    delete_temporary_audio(asset.stream_id)
+
+
+def delete_temporary_audio(stream_id):
     root=(Path(settings.data_dir)/'audio-temp').resolve()
-    temporary=(root/(asset.stream_id+'.wav')).resolve()
+    temporary=(root/(stream_id+'.wav')).resolve()
     if temporary.is_relative_to(root):temporary.unlink(missing_ok=True)
+
+
+def cleanup_session_files(payload):
+    store = get_storage()
+    for key in payload['keys']:
+        store.delete(key)
+    for stream_id in payload['streams']:
+        delete_temporary_audio(stream_id)
 
 
 def validate_key(key: str):

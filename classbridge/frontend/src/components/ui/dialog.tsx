@@ -48,13 +48,13 @@ export function Dialog({
             // restoration must not steal focus from the newly opened form.
             if (document.querySelector('[role="dialog"][data-state="open"]'))
               return;
-            if (opener.current?.isConnected) opener.current.focus();
+            if (opener.current?.isConnected) opener.current.focus({ preventScroll: true });
             else
               document
                 .querySelector<HTMLButtonElement>(
                   "[data-dialog-fallback-focus]",
                 )
-                ?.focus();
+                ?.focus({ preventScroll: true });
           }}
         >
           <Primitive.Title className="sr-only">{title}</Primitive.Title>

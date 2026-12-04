@@ -340,7 +340,7 @@ if (phase === 'after') {
   await page.waitForFunction(()=>document.documentElement.classList.contains('dark'));
   await page.screenshot({path:resolve(output,'mobile-390-session-dark.png'),animations:'disabled'});
   await page.locator('.session-details > summary').click();
-  for(const name of ['删除会话','清空','本会话资料']) assert.equal(await page.getByRole('button',{name,exact:true}).isDisabled(),true);
+  for(const name of ['删除会话','重置会话内容','本会话资料']) assert.equal(await page.getByRole('button',{name,exact:true}).isDisabled(),true);
   await page.keyboard.press('Escape');
   assert.equal(await page.evaluate(()=>window.auditSockets.length),socketCount);
   assert.equal(await page.evaluate(()=>window.auditSockets.at(-1).sent.filter(x=>JSON.parse(x).type==='start').length),1);

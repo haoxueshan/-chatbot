@@ -34,6 +34,8 @@ import type { Citation, Preferences, Segment, Session, Stage } from "../lib/type
 import { Chat, type ChatLayout } from "./Chat";
 import { DeferredView } from "./DeferredView";
 import { Dialog } from "./ui/dialog";
+import { SessionDeleteDetails } from "./SessionDeleteDetails";
+import { Button } from "./ui/button";
 import { ASRSelector } from "./ASRModels";
 import { useI18n } from "../i18n/I18nProvider";
 
@@ -194,7 +196,8 @@ export function SessionView({
   back,
   notify,
   openSession,
-  deleted,
+  deleteSession,
+  resetSession,
 }: {
   session: Session;
   preferences: Preferences;
@@ -206,9 +209,14 @@ export function SessionView({
   back: () => void;
   notify: (m: string) => void;
   openSession: (id: string) => void;
-  deleted: () => void;
+  deleteSession: (id: string) => Promise<void>;
+  resetSession: (id: string) => Promise<{ event_seq?: number }>;
 }) {
   const { t, language } = useI18n();
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+  const [resetBusy, setResetBusy] = useState(false);
   const [microphoneId, setMicrophoneId] = useState(() => {
     try { return typeof window === "undefined" ? "" : window.localStorage.getItem("classbridge.microphone.v1") || ""; }
     catch { return ""; }
@@ -525,23 +533,8 @@ export function SessionView({
                 className="icon-button danger"
                 title={t("sessionTools.delete")}
                 aria-label={t("sessionTools.delete")}
-                disabled={live.active || live.settling}
-                onClick={async () => {
-                  if (
-                    confirm(
-                      t("sessionTools.deleteConfirm"),
-                    )
-                  ) {
-                    try {
-                      await request(`/sessions/${session.id}`, {
-                        method: "DELETE",
-                      });
-                      deleted();
-                    } catch (e) {
-                      notify(t("common.error"));
-                    }
-                  }
-                }}
+                disabled={live.active || live.settling || ["preparing", "recording", "processing"].includes(session.status)}
+                onClick={() => { setDeleteError(""); setDeleteOpen(true); }}
               >
                 <Trash2 size={17} />
               </button>
@@ -652,23 +645,18 @@ export function SessionView({
               <div>
                 <button
                   className="text-button"
-                  disabled={live.active || live.settling || !live.segments.length}
+                  disabled={live.active || live.settling || resetBusy || (!live.segments.length &&
+                    session.audio_status !== "available" && !session.tasks?.length && !session.stages?.length)}
                   onClick={async () => {
                     if (
                       confirm(t("sessionTools.clearConfirm"))
                     ) {
+                      setResetBusy(true);
                       try {
-                        const result = await request<{ event_seq?: number }>(
-                          `/sessions/${session.id}/segments`,
-                          {
-                            method: "DELETE",
-                          },
-                        );
-                        live.clear(result.event_seq);
-                        refresh();
+                        live.clear((await resetSession(session.id)).event_seq);
                       } catch (e) {
-                        notify(t("common.error"));
-                      }
+                        notify(e instanceof Error ? e.message : t("common.error"));
+                      } finally { setResetBusy(false); }
                     }
                   }}
                 >
@@ -1038,6 +1026,21 @@ export function SessionView({
           chunkId: selectedSource.chunk_id, page: selectedSource.page, quote: selectedSource.quote,
           close: () => setSelectedSource(null) }}/>
       )}
+      {deleteOpen && <Dialog title={t("workspace.remove")} busy={deleteBusy} close={() => setDeleteOpen(false)}>
+        <SessionDeleteDetails session={session}/>
+        {deleteError && <p role="alert">{deleteError}</p>}
+        <Button variant="secondary" disabled={deleteBusy} onClick={() => setDeleteOpen(false)}>{t("folders.cancel")}</Button>
+        <Button variant="destructive" disabled={deleteBusy || live.active || live.settling} onClick={async () => {
+          setDeleteBusy(true);
+          setDeleteError("");
+          try {
+            await deleteSession(session.id);
+            setDeleteOpen(false);
+          } catch (error) {
+            setDeleteError(error instanceof Error ? error.message : t("common.error"));
+          } finally { setDeleteBusy(false); }
+        }}>{t(deleteBusy ? "workspace.removing" : "workspace.remove")}</Button>
+      </Dialog>}
       {documentsOpen && (
         <Dialog title={t("sessionTools.documents")} className="session-documents" close={() => setDocumentsOpen(false)}>
             <div className="modal-title">

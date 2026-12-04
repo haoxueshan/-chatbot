@@ -1,27 +1,31 @@
 from io import BytesIO
 from html import escape
 from datetime import datetime, timezone
+import hashlib
+import json
+import logging
 import unicodedata
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from app.schemas.sessions import CreateSession, ExportRequest, SessionTargets
 from typing import Literal
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func, or_
+from sqlalchemy import func
 from sqlalchemy.orm import Session as DBSession
 from app.api.auth import current_user
 from app.config import settings
 from app.db import get_db
-from app.models import User, Session, SegmentRevision, Translation, Event, Stage, AudioAsset, RecognitionStream, Chunk, Chat, Citation, ProcessingTask, Outbox, Fact, ActionItem, Document
+from app.models import User, Session, SegmentRevision, Translation, Event, Stage, AudioAsset, RecognitionStream, Chunk, Chat, Citation, ProcessingTask, Outbox, Fact, ActionItem, Document, uid
 from app.services.events import latest_segments, serialize_segment, serialize_segments, enqueue, emit, unconfirmed_segments, lock_transcript_session
 from app.services.timing import captured_duration_ms
 from app.services.retired_tasks import RETIRED_TASK_KIND
 from app.schemas.stages import stage_text
 from app.services.translation_languages import default_target_codes, legacy_target, requested_target_codes, SupportedTargetLanguage, LANGUAGES
 from app.services.session_folders import FolderSelection, lock_owner, owned_folder
-from app.services.session_workspace import list_workspace, navigation, pinned_ids
+from app.services.session_workspace import list_workspace, navigation, pinned_ids, search_sessions, utc_iso
 
 router = APIRouter(prefix='/api/sessions', tags=['Sessions'])
+logger = logging.getLogger(__name__)
 
 
 def owned_session(db, session_id, user_id):
@@ -43,7 +47,7 @@ def session_dict(db, row, detail=False, *, status_only=False):
     result = {'id':row.id,'folder_id':row.folder_id,'title':row.title,'kind':row.kind,'mode':row.mode,'status':row.status,
       'target_language':legacy_target(row.target_languages), 'target_languages':row.target_languages,
       'target_languages_locked':row.target_languages_locked,
-      'retain_audio':row.retain_audio,'created_at':row.created_at.isoformat(),'duration_ms':row.duration_ms,
+      'retain_audio':row.retain_audio,'created_at':utc_iso(row.created_at),'duration_ms':row.duration_ms,
       'asr_profile_id':row.asr_profile_id,'asr_snapshot':row.asr_snapshot,
       'event_seq':row.event_seq,'active_stream_id':row.active_stream_id,'captured_ms':captured_duration_ms(db,row.id),
       'audio_status':'available' if any(a.status=='ready' for a in audio) else ('recording' if any(a.status=='writing' for a in audio) else 'not_saved')}
@@ -116,10 +120,7 @@ def list_sessions(q: str = Query('',max_length=250), user: User = Depends(curren
                               kind=kind, mode=mode, status=status, language=language, audio=audio,
                               created_from=created_from, created_before=created_before, sort=sort,
                               limit=limit, offset=offset)
-    if q:
-        ids = db.query(SegmentRevision.session_id).join(Session,Session.id==SegmentRevision.session_id).filter(Session.user_id==user.id,SegmentRevision.text.contains(q,autoescape=True))
-        translated = db.query(SegmentRevision.session_id).join(Translation,Translation.segment_id==SegmentRevision.id).join(Session,Session.id==SegmentRevision.session_id).filter(Session.user_id==user.id,Translation.text.contains(q,autoescape=True))
-        query = query.filter(or_(Session.title.contains(q,autoescape=True),Session.id.in_(ids),Session.id.in_(translated)))
+    query = search_sessions(query, q.strip(), user.id, dialect=db.bind.dialect.name)
     return [session_dict(db,s) for s in query.order_by(Session.created_at.desc()).limit(500)]
 
 
@@ -209,6 +210,12 @@ def get_session_status(session_id: str, user: User = Depends(current_user), db: 
     return session_dict(db, row, True, status_only=True)
 
 
+@router.get('/{session_id}/exists')
+def verify_session(session_id: str, user: User = Depends(current_user), db: DBSession = Depends(get_db)):
+    owned_session(db, session_id, user.id)
+    return {'id': session_id}
+
+
 def require_subtitle_protocol(languages, protocol, *, writing=True):
     if len(languages) == 1:
         return
@@ -273,53 +280,83 @@ def remove_derived(db,row):
         db.query(cls).filter_by(session_id=row.id).delete(synchronize_session=False)
 
 
+def lock_owned_session(db, session_id, user_id):
+    lock_owner(db, user_id)
+    owned_session(db, session_id, user_id)
+    row = lock_transcript_session(db, session_id)
+    if row is None:
+        raise HTTPException(404, detail={'code': 'not_found', 'message': '会话不存在'})
+    return row
+
+
+def queue_session_file_cleanup(db, row, *, documents):
+    keys = set()
+    for task in db.query(ProcessingTask).filter_by(session_id=row.id, kind='export'):
+        keys.add((task.result or {}).get('storage_key') or f"exports/{row.id}/{task.id}.{task.payload.get('format', 'pdf')}")
+    audio = db.query(AudioAsset).filter_by(session_id=row.id).all()
+    keys.update(asset.storage_key for asset in audio)
+    keys.update(doc.storage_key for doc in documents)
+    cleanup = enqueue(db, row.user_id, 'cleanup_session_files', f'cleanup:{row.id}:{uid()}',
+                      {'keys': sorted(keys), 'streams': [asset.stream_id for asset in audio]}) if keys or audio else None
+    return audio, cleanup
+
+
+def commit_session_removal(db, cleanup):
+    db.commit()
+    if cleanup is None:
+        return
+    from app.services.storage import cleanup_session_files
+    task_id = cleanup.id
+    try:
+        cleanup_session_files(cleanup.payload)
+        db.query(ProcessingTask).filter_by(id=task_id, status='pending').update(
+            {'status': 'completed', 'result': {'cleaned': True}}, synchronize_session=False)
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.warning('session_file_cleanup_deferred task_id=%s', task_id)
+
+
 @router.delete('/{session_id}/segments')
 def clear_segments(session_id:str,user:User=Depends(current_user),db:DBSession=Depends(get_db)):
-    row=owned_session(db,session_id,user.id);prevent_active(row)
-    from app.services.storage import get_storage
-    for task in db.query(ProcessingTask).filter_by(session_id=row.id,kind='export'):
-        if (task.result or {}).get('storage_key'):get_storage().delete(task.result['storage_key'])
+    row=lock_owned_session(db,session_id,user.id);prevent_active(row)
+    audio, cleanup = queue_session_file_cleanup(db, row, documents=[])
     remove_derived(db,row)
-    from app.services.storage import get_storage
-    for audio in db.query(AudioAsset).filter_by(session_id=row.id):
-        from app.services.storage import delete_audio_files
-        delete_audio_files(audio);db.delete(audio)
+    for asset in audio:
+        db.delete(asset)
     db.query(RecognitionStream).filter_by(session_id=row.id).delete(synchronize_session=False)
     # event_seq never resets: reconnect cursors cannot confuse old and new generations.
     row.duration_ms=0
     row.status='idle';row.active_stream_id=None
-    emit(db,row,'session.state',state='idle',status='idle',cleared=True)
-    db.commit();return {'ok':True,'event_seq':row.event_seq}
+    event_data = emit(db,row,'session.state',state='idle',status='idle',cleared=True)
+    commit_session_removal(db, cleanup)
+    return {'ok': True, 'event_seq': event_data['event_seq']}
 
 
 @router.delete('/{session_id}')
 def delete_session(session_id:str,user:User=Depends(current_user),db:DBSession=Depends(get_db)):
-    lock_owner(db, user.id)
-    row=owned_session(db,session_id,user.id);prevent_active(row)
+    row=lock_owned_session(db,session_id,user.id);prevent_active(row)
     db.refresh(user)
     if row.id in pinned_ids(user):
         user.settings = {**user.settings, 'workspace_pins': [item for item in pinned_ids(user) if item != row.id]}
-    from app.services.storage import get_storage
-    store=get_storage()
-    for task in db.query(ProcessingTask).filter_by(session_id=row.id,kind='export'):
-        if (task.result or {}).get('storage_key'):store.delete(task.result['storage_key'])
+    documents = db.query(Document).filter_by(session_id=row.id).all()
+    _, cleanup = queue_session_file_cleanup(db, row, documents=documents)
     referenced_chats=db.query(Citation.chat_id).filter_by(session_id=row.id)
     db.query(Chat).filter(Chat.id.in_(referenced_chats)).delete(synchronize_session=False)
-    from app.services.storage import delete_audio_files
-    for audio in db.query(AudioAsset).filter_by(session_id=row.id): delete_audio_files(audio)
     # Delete session-linked documents alongside their originals; no orphan private files.
-    for doc in db.query(Document).filter_by(session_id=row.id):
-        store.delete(doc.storage_key);db.delete(doc)
-    db.delete(row);db.commit();return {'ok':True}
+    for doc in documents:
+        db.delete(doc)
+    db.delete(row)
+    commit_session_removal(db, cleanup)
+    return {'ok':True}
 
 
 @router.post('/{session_id}/summarize',status_code=202)
 def summarize(session_id:str,user:User=Depends(current_user),db:DBSession=Depends(get_db)):
-    row=owned_session(db,session_id,user.id)
+    row=lock_owned_session(db,session_id,user.id)
     rows=latest_segments(db,row.id)
     if not rows: raise HTTPException(409,detail={'code':'no_evidence','message':'尚无稳定原文可提取'})
     fingerprint=':'.join(f'{s.id}' for s in rows)
-    import hashlib
     key=hashlib.sha256(fingerprint.encode()).hexdigest()
     task=enqueue(db,user.id,'summarize',f'summary:{row.id}:{key}',{'session_id':row.id,'user_id':user.id},session_id=row.id)
     db.commit();return {'task_id':task.id,'status':task.status}
@@ -327,7 +364,7 @@ def summarize(session_id:str,user:User=Depends(current_user),db:DBSession=Depend
 
 @router.post('/{session_id}/reprocess',status_code=202)
 def reprocess(session_id:str,user:User=Depends(current_user),db:DBSession=Depends(get_db)):
-    row=owned_session(db,session_id,user.id);prevent_active(row)
+    row=lock_owned_session(db,session_id,user.id);prevent_active(row)
     if row.mode!='real': raise HTTPException(409,detail={'code':'demo_audio_unavailable','message':'模拟会话没有真实音频，无法会后转写'})
     audio=db.query(AudioAsset).filter(AudioAsset.session_id==row.id,AudioAsset.status=='ready',AudioAsset.expires_at>datetime.now(timezone.utc)).all()
     if not audio: raise HTTPException(409,detail={'code':'audio_unavailable','message':'未保留可用音频，无法会后转写'})
@@ -366,11 +403,11 @@ def export_time(start, end=None):
     return stamp(start) if end is None else f'{stamp(start)}–{stamp(end)}'
 
 
-def export_text(db, row, markdown=True, *, include_source=True, include_unconfirmed=False, target_languages=None):
+def export_text(db, row, markdown=True, *, include_source=True, include_unconfirmed=False, target_languages=None, title=None):
     languages = export_languages(row, target_languages, include_source)
     heading = '## ' if markdown else ''
     labels = ' / '.join(LANGUAGES[code]['label'] for code in languages) or '无'
-    lines = [('# ' if markdown else '') + row.title,
+    lines = [('# ' if markdown else '') + (row.title if title is None else title),
              f'模式：{"模拟演示" if row.mode == "demo" else "真实识别"}', f'字幕翻译目标语言：{labels}', '']
     sources = latest_segments(db, row.id)
     segments = serialize_segments(db, row, sources)
@@ -435,13 +472,14 @@ def export(session_id: str, format: Literal['md', 'txt', 'pdf'] = 'md', include_
 
 @router.post('/{session_id}/exports',status_code=202)
 def queue_export(session_id:str,body:ExportRequest,user:User=Depends(current_user),db:DBSession=Depends(get_db)):
-    row=owned_session(db,session_id,user.id)
+    row=lock_owned_session(db,session_id,user.id)
     requested = body.target_languages if 'target_languages' in body.model_fields_set else None
     languages = export_languages(row, requested, body.include_source)
-    scope = f'{int(body.include_source)}:{int(body.include_unconfirmed)}:{",".join(languages)}'
-    payload = {'format': body.format, 'include_source': body.include_source,
+    payload = {'title': row.title, 'format': body.format, 'include_source': body.include_source,
                'include_unconfirmed': body.include_unconfirmed, 'target_languages': languages}
-    task = enqueue(db, user.id, 'export', f'export:{row.id}:{row.event_seq}:{body.format}:{scope}', payload, session_id=row.id)
+    stage_ids = [id for id, in db.query(Stage.id).filter_by(session_id=row.id).order_by(Stage.id)]
+    fingerprint = hashlib.sha256(json.dumps([1, row.event_seq, stage_ids, payload], sort_keys=True).encode()).hexdigest()
+    task = enqueue(db, user.id, 'export', f'export:{row.id}:{fingerprint}', payload, session_id=row.id)
     db.commit();return {'task_id':task.id,'status':task.status}
 
 

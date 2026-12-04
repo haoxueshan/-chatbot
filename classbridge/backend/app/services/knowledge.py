@@ -74,8 +74,12 @@ async def index_segment(db, segment_id):
         return {"chunk_id": existing.id}
     embedding = demo_vector(segment.text) if segment.mode == "demo" else (await AliyunProvider().embeddings([segment.text]))[0]
     # Recheck after external work, so deletion cannot resurrect a source.
+    session_id = session.id
     db.expire_all()
-    if db.get(SegmentRevision, segment_id) is None or db.get(Session, segment.session_id) is None:
+    from app.services.events import lock_transcript_session
+    session = lock_transcript_session(db, session_id)
+    segment = db.get(SegmentRevision, segment_id)
+    if segment is None or session is None:
         return {"skipped": "source_deleted"}
     current=db.scalar(select(SegmentRevision).where(SegmentRevision.session_id==segment.session_id,
         SegmentRevision.sentence_id==segment.sentence_id).order_by(SegmentRevision.source_revision.desc()))
@@ -168,17 +172,19 @@ async def summarize(db, session_id, user_id=None):
                 due = item.get("due_original")
                 entry.update(owner=owner if isinstance(owner, str) and owner in evidence else None, due_original=due if isinstance(due, str) and due in evidence else None, due_normalized=None, due_basis="待人工确认" if due else None)
             clean[field].append(entry)
+    # Keep revision identities before expiring ORM objects that a reset may delete.
+    ids = [row.id for row in rows]
+    from app.services.events import lock_transcript_session
     db.expire_all()
-    current_session = db.scalar(select(Session).where(Session.id == session_id).with_for_update())
+    current_session = lock_transcript_session(db, session_id)
     if not current_session:
         return {"skipped": "session_deleted"}
+    if any(db.get(SegmentRevision, id) is None for id in ids):
+        return {"skipped": "sources_deleted"}
     # Concurrent stop/manual/timer tasks may finish against identical evidence.
     covered = {(s['sentence_id'], s['source_revision']) for st in db.scalars(select(Stage).where(Stage.session_id == session_id)) for s in st.sources}
     if all((row.sentence_id, row.source_revision) in covered for row in rows):
         return {"skipped": "already_summarized"}
-    # Only persist if every revision still exists. Later revisions do not erase the old evidence.
-    if any(db.get(SegmentRevision, row.id) is None for row in rows):
-        return {"skipped": "sources_deleted"}
     current_versions={r.sentence_id:r.source_revision for r in latest_segments(db,session_id)}
     if any(current_versions.get(r.sentence_id)!=r.source_revision for r in rows):
         return {'skipped':'superseded_source'}

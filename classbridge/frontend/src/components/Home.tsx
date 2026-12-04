@@ -17,6 +17,7 @@ import { Card } from "./ui/card";
 import { Input } from "./ui/input";
 import { Badge } from "./ui/badge";
 import { Dialog } from "./ui/dialog";
+import { SessionDeleteDetails } from "./SessionDeleteDetails";
 import { FolderNavigation, type FolderNavigationProps } from "./SessionFolders";
 
 const kinds = ["classroom", "meeting", "interview"] as const;
@@ -42,7 +43,7 @@ export function Home({
   filters?: SessionFilters;
   updateFilters?: (filters: SessionFilters) => void;
   summary?: SessionPage | null;
-  listState?: "idle" | "loading" | "more" | "error" | "error-more";
+  listState?: "idle" | "loading" | "refreshing" | "more" | "error" | "error-more";
   loadMore?: () => void;
   reloadList?: () => void;
   pins?: string[];
@@ -74,10 +75,14 @@ export function Home({
   }, []);
   useEffect(() => { setSelectedIds([]); }, [search, folderNavigation?.selected, filters]);
   useEffect(() => {
+    setSelectedIds(ids => ids.every(id => sessions.some(row => row.id === id))
+      ? ids : ids.filter(id => sessions.some(row => row.id === id)));
+  }, [sessions]);
+  useEffect(() => {
     try { localStorage.setItem("classbridge.sessions.compact", String(compact)); } catch { /* optional storage */ }
   }, [compact]);
   const visibleIds = selectedIds.filter(id => sessions.some(session => session.id === id));
-  const batchDisabled = moving || folderNavigation?.disabled;
+  const batchDisabled = moving || folderNavigation?.disabled || listState === "loading" || listState === "error";
   const count = summary?.total ?? sessions.length;
   const real = summary?.real ?? sessions.filter(session => session.mode === "real").length;
   const total = summary?.captured_ms ?? sessions.reduce((sum, row) => sum + (row.captured_ms ?? 0), 0);
@@ -184,7 +189,7 @@ export function Home({
             </>}
           </div>
         )}
-        {(listState === "loading" || listState === "more") && <p role="status" className="muted tiny">{t("workspace.loading")}</p>}
+        {(listState === "loading" || listState === "more" || listState === "refreshing") && <p role="status" className="muted tiny">{t("workspace.loading")}</p>}
         {(listState === "error" || listState === "error-more") && <p role="alert">{t("workspace.error")} <button className="text-button" onClick={
           listState === "error-more" ? loadMore : reloadList
         }>{t("workspace.refresh")}</button></p>}
@@ -193,7 +198,7 @@ export function Home({
           {sessions.map((session) => {
             const languages = names(session);
             const pinned = pins.includes(session.id);
-            return <div key={session.id} className={`session-entry${visibleIds.includes(session.id) ? " is-selected" : ""}`}>
+            return <div key={session.id} data-session-id={session.id} className={`session-entry${visibleIds.includes(session.id) ? " is-selected" : ""}`}>
               {batch && <label className="session-select">
                 <input type="checkbox" aria-label={t("home.selectSession", { title: session.title })}
                   checked={visibleIds.includes(session.id)}
@@ -278,14 +283,17 @@ export function Home({
       {dialog.type === "info" ? <p>{names(dialog.row).join(" / ") || t("workspace.noLanguage")} · {stateLabel(dialog.row.status)}
         {" · "}{formatDate(language, dialog.row.created_at)}</p> : <form onSubmit={e => {
         e.preventDefault();
+        if (batchDisabled) return;
         if (dialog.type === "rename" && title.trim() && onManage) void run(() => onManage(dialog.row.id, { title }), true);
         if (dialog.type === "delete" && onRemove) void run(() => onRemove(dialog.row.id), true);
       }}>
         {dialog.type === "rename" ? <Input aria-label={t("newSession.name")} required maxLength={250} value={title}
-          onChange={e => setTitle(e.target.value)}/> : <p>{t("workspace.removeConfirm", { title: dialog.row.title })}</p>}
+          onChange={e => setTitle(e.target.value)}/> : <SessionDeleteDetails session={dialog.row}/>}
         {error && <p role="alert">{error}</p>}
-        <Button disabled={busy || (dialog.type === "rename" && !title.trim())}
-          type="submit">{t(dialog.type === "rename" ? "workspace.rename" : "workspace.remove")}</Button>
+        <Button variant="secondary" disabled={busy} onClick={() => setDialog(null)}>{t("folders.cancel")}</Button>
+        <Button disabled={busy || batchDisabled || (dialog.type === "rename" && !title.trim())}
+          variant={dialog.type === "delete" ? "destructive" : "primary"}
+          type="submit">{t(dialog.type === "rename" ? "workspace.rename" : busy ? "workspace.removing" : "workspace.remove")}</Button>
       </form>}
     </Dialog>}
   </div>;

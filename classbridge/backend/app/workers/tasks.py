@@ -10,7 +10,7 @@ from app.config import settings
 from app.db import SessionLocal, check_db
 from app.db_schema import DatabaseStartupError
 from app.models import ProcessingTask, Outbox, Session, SegmentRevision, Translation, AudioAsset, RecognitionStream, User, now
-from app.services.events import emit, save_translation, save_final, enqueue, latest_segments
+from app.services.events import emit, save_translation, save_final, enqueue, latest_segments, lock_transcript_session
 from app.services.translation_timing import TranslationTiming, wall_queue_ms
 from app.services.translation_languages import task_target, translation_task_key
 from app.services.retired_tasks import RETIRED_TASK_KIND, cancel_retired_task, cancel_retired_tasks
@@ -100,7 +100,7 @@ async def translate(db,task):
     if reused is None and ('preview_handoff' in task.payload or task.payload.get('preview_failed')):
         raise ProviderError('preview_outcome_unknown', '历史翻译结果不确定，已保留原文并停止自动重复请求。')
 
-    source_id, source_text = row.id, row.text
+    source_id, source_text, session_id, task_id = row.id, row.text, session.id, task.id
     execution_time = now()
     queue_wait, clock_skew = wall_queue_ms(task.created_at, execution_time)
     source_wait, _ = wall_queue_ms(row.created_at, execution_time)
@@ -132,11 +132,11 @@ async def translate(db,task):
         raise ProviderError('format_error', '翻译服务未返回文本，原文已保留。')
 
     db.expire_all()
+    current = lock_transcript_session(db, session_id)
     row = db.get(SegmentRevision, source_id)
     if not row:
         return {'skipped': 'source_deleted'}
-    current = db.get(Session, row.session_id)
-    current_task = db.get(ProcessingTask, task.id)
+    current_task = db.get(ProcessingTask, task_id)
     if (not current or not current_task or current_task.status != 'running'
             or not _matches_translation_source(current_task, current, row)
             or task_target(current_task, current, row.id) != language):
@@ -207,7 +207,7 @@ async def reprocess(db,task):
         if not sentences:
             raise ProviderError('empty_transcript','会后识别未返回可用文字，已保留现有字幕；不会用空结果替换原文。')
         db.expire_all()
-        session=db.get(Session,session_id);audio=db.get(AudioAsset,audio_id);task=db.get(ProcessingTask,task_id)
+        session=lock_transcript_session(db,session_id);audio=db.get(AudioAsset,audio_id);task=db.get(ProcessingTask,task_id)
         if not session or not audio or not task:return {'skipped':'source_deleted'}
         if session.user_id!=user_id or audio.session_id!=session_id:raise ValueError('音频归属已变更')
         if session.status in ('preparing','recording','processing'):raise ValueError('录音重新开始，会后校正结果未覆盖当前字幕')
@@ -300,7 +300,10 @@ async def execute_task(task_id):
         claimed=db.execute(update(ProcessingTask).where(ProcessingTask.id==task_id,
             ProcessingTask.status.in_(['pending','retry'])).values(status='running',attempts=ProcessingTask.attempts+1,updated_at=now()))
         if claimed.rowcount!=1:db.rollback();return
-        db.commit();db.refresh(task)
+        db.commit()
+        task=db.get(ProcessingTask,task_id,populate_existing=True)
+        if not task or task.status!='running':return
+        export_key = None
         try:
             if task.kind=='translate': result=await translate(db,task)
             elif task.kind=='reprocess': result=await reprocess(db,task)
@@ -309,20 +312,28 @@ async def execute_task(task_id):
                 from app.services.exporting import render_pdf
                 from app.services.storage import get_storage
                 row=db.get(Session,task.session_id)
-                if not row:return
+                if not row or row.user_id!=task.user_id:return
+                session_id=task.session_id
+                user_id=task.user_id
                 format=task.payload.get('format','pdf')
+                title=task.payload.get('title',row.title)
                 content = export_text(db, row, format == 'md', include_source=task.payload.get('include_source', True),
                                       include_unconfirmed=task.payload.get('include_unconfirmed', False),
-                                      target_languages=task.payload.get('target_languages'))
+                                      target_languages=task.payload.get('target_languages'), title=title)
                 key = f'exports/{row.id}/{task.id}.{format}'
-                title=row.title
                 db.commit()
                 value=await asyncio.to_thread(render_pdf,content,title) if format=='pdf' else content.encode('utf-8')
                 db.expire_all()
-                if db.get(Session,task.session_id) is None:return
-                # Keep the final write + database result in one uninterrupted
-                # section so deletion cannot race an orphan export into storage.
+                row=lock_transcript_session(db,session_id)
+                task=db.get(ProcessingTask,task_id)
+                if not row or row.user_id!=user_id or not task or task.status!='running':return
+                # Reset and delete use the same database lock. Render before taking it.
+                export_key=key
                 get_storage().put(key,value);result={'storage_key':key}
+            elif task.kind=='cleanup_session_files':
+                from app.services.storage import cleanup_session_files
+                await asyncio.to_thread(cleanup_session_files, task.payload)
+                result={'cleaned':True}
             else:
                 from app.services.knowledge import handle_task
                 result=await handle_task(task.kind,task.payload,db)
@@ -341,9 +352,15 @@ async def execute_task(task_id):
                 task.error=None if polls<180 else '文件转写等待超过允许轮询次数';task.updated_at=now();db.commit()
         except Exception as exc:
             db.rollback();task=db.get(ProcessingTask,task_id)
+            if export_key and task and task.status=='running':
+                from app.services.storage import get_storage
+                try:
+                    get_storage().delete(export_key)
+                except Exception:
+                    logger.warning('export_cleanup_failed task_id=%s',task_id)
             if not task:return
             from app.providers.errors import ProviderError
-            retryable=task.kind!='translate' and isinstance(exc,ProviderError) and exc.retryable
+            retryable=task.kind=='cleanup_session_files' or (task.kind!='translate' and isinstance(exc,ProviderError) and exc.retryable)
             task.error=exc.message if isinstance(exc,ProviderError) else (str(exc)[:500] if isinstance(exc,ValueError) else '后台处理失败，请查看服务端错误类型')
             task.status='retry' if retryable and task.attempts<task.max_attempts else 'failed'
             task.updated_at=now()
@@ -418,6 +435,9 @@ def recover_abandoned():
     with SessionLocal() as db:
         cancel_retired_tasks(db)
         for task in db.query(ProcessingTask).filter(ProcessingTask.status=='running',ProcessingTask.updated_at<now()-timedelta(minutes=15)):
+            if task.kind=='cleanup_session_files' and task.attempts<task.max_attempts:
+                task.status='retry'
+                continue
             # Recovery is deliberately conservative for chargeable operations.
             task.status='failed';task.error='后台进程中断，结果不确定；已停止自动重试以避免重复调用'
             _task_failed_event(db,task,'worker_interrupted')

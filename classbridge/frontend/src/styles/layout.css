@@ -406,3 +406,15 @@
   }
 }
 .app-shell { height: var(--cb-visual-height, 100dvh); }
+.workspace-sync {
+  position: fixed;
+  inset-inline-end: 1rem;
+  top: 4.5rem;
+  z-index: 40;
+  max-width: calc(100vw - 2rem);
+  padding: .75rem;
+  background: hsl(var(--card));
+  color: hsl(var(--card-foreground));
+  border: 1px solid hsl(var(--border));
+  border-radius: .5rem;
+}

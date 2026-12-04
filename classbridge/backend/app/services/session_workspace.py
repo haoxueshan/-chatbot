@@ -4,8 +4,10 @@ from datetime import datetime, timezone
 from fastapi import HTTPException
 from sqlalchemy import case, cast, exists, func, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import aliased
 
-from app.models import AudioAsset, RecognitionStream, SegmentRevision, Session, Translation
+from app.models import AudioAsset, ProcessingTask, RecognitionStream, SegmentRevision, Session, Translation
+from app.services.retired_tasks import RETIRED_TASK_KIND
 from app.services.translation_languages import legacy_target
 
 
@@ -13,14 +15,30 @@ def pinned_ids(user):
     return list((user.settings or {}).get('workspace_pins', ()))
 
 
-def search_sessions(query, term, user_id):
+def search_sessions(query, term, user_id, *, dialect):
     if not term:
         return query
-    sources = select(SegmentRevision.session_id).join(Session, Session.id == SegmentRevision.session_id).where(
-        Session.user_id == user_id, SegmentRevision.text.contains(term, autoescape=True))
-    translations = select(SegmentRevision.session_id).join(Translation, Translation.segment_id == SegmentRevision.id).join(
-        Session, Session.id == SegmentRevision.session_id).where(
-        Session.user_id == user_id, Translation.text.contains(term, autoescape=True))
+    newer = aliased(SegmentRevision)
+    current = select(SegmentRevision.session_id).join(Session, Session.id == SegmentRevision.session_id).where(
+        Session.user_id == user_id, SegmentRevision.status == 'final',
+        ~exists().where(newer.session_id == SegmentRevision.session_id,
+                        newer.sentence_id == SegmentRevision.sentence_id,
+                        newer.source_revision > SegmentRevision.source_revision))
+    sources = current.where(SegmentRevision.text.contains(term, autoescape=True))
+    later = aliased(Translation)
+    if dialect == 'postgresql':
+        enabled = cast(Session.target_languages, JSONB).op('?')(Translation.target_language)
+    else:
+        languages = func.json_each(Session.target_languages).table_valued('value')
+        enabled = exists(select(1).select_from(languages).where(languages.c.value == Translation.target_language)
+                         .correlate(Session, Translation))
+    translations = current.join(Translation, Translation.segment_id == SegmentRevision.id).where(
+        Translation.status == 'final', Translation.source_revision == SegmentRevision.source_revision,
+        Translation.text.contains(term, autoescape=True), enabled,
+        ~exists().where(later.segment_id == Translation.segment_id, later.status == 'final',
+                        later.source_revision == Translation.source_revision,
+                        later.target_language == Translation.target_language,
+                        later.translation_revision > Translation.translation_revision))
     return query.where(or_(Session.title.contains(term, autoescape=True),
                            Session.id.in_(sources), Session.id.in_(translations)))
 
@@ -40,15 +58,22 @@ def _audio_status():
 
 def _item(row):
     item = dict(row)
-    item['created_at'] = item['created_at'].isoformat()
+    item['created_at'] = utc_iso(item['created_at'])
     item['target_language'] = legacy_target(item['target_languages'])
     return item
+
+
+def utc_iso(value):
+    return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).isoformat()
 
 
 def _list_projection():
     return select(Session.id, Session.title, Session.kind, Session.mode, Session.status, Session.folder_id,
                   Session.created_at, Session.target_languages, Session.duration_ms, Session.retain_audio,
-                  _captured().label('captured_ms'), _audio_status().label('audio_status'))
+                  _captured().label('captured_ms'), _audio_status().label('audio_status'),
+                  exists().where(ProcessingTask.session_id == Session.id,
+                                 ProcessingTask.kind != RETIRED_TASK_KIND,
+                                 ProcessingTask.status.in_(['pending', 'retry', 'running'])).label('has_pending_tasks'))
 
 
 def navigation(db, user):
@@ -65,7 +90,8 @@ def list_workspace(db, user, *, term, folder_id, unfiled, kind, mode, status, la
         raise HTTPException(422, detail={'code': 'timezone_required', 'message': '日期必须包含时区'})
     if created_from and created_before and created_from >= created_before:
         raise HTTPException(422, detail={'code': 'invalid_date_range', 'message': '结束时间须晚于开始时间'})
-    query = search_sessions(_list_projection().where(Session.user_id == user.id), term, user.id)
+    query = search_sessions(_list_projection().where(Session.user_id == user.id), term, user.id,
+                            dialect=db.bind.dialect.name)
     if folder_id or unfiled:
         query = query.where(Session.folder_id == folder_id)
     for col, value in ((Session.kind, kind), (Session.mode, mode), (Session.status, status), (_audio_status(), audio)):

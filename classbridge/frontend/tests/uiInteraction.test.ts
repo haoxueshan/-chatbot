@@ -1343,7 +1343,7 @@ test("responsive presentation and tools keep one real-mode capture until explici
       await act(async () => { window.dispatchEvent(new Event('resize')); window.dispatchEvent(new Event('orientationchange')); });
       await act(async () => { details.open=true; });
       assert.equal(button('删除会话').disabled,true);
-      assert.equal(button('清空').disabled,true);
+      assert.equal(button('重置会话内容').disabled,true);
       assert.equal(button('本会话资料').disabled,true);
       assert.equal(view.container.querySelector<HTMLSelectElement>('[aria-label="语音识别模型"]')!.disabled,true);
       await click('切换侧栏');
