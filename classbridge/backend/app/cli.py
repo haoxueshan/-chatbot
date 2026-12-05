@@ -4,10 +4,14 @@ import os
 import sys
 from app.db import SessionLocal, init_db
 from app.db_schema import DatabaseStartupError
+from app.config import PASSWORD_VERIFICATION_MAX_LENGTH, settings
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from app.models import Administrator, AdminLoginSession, User, LoginSession
-from app.services.accounts import AccountError, hasher, lock_account, username_for_new_account, validate_password
+from app.services.accounts import (
+    AccountError, SYSTEM_ADMIN_PASSWORD_MIN_LENGTH, hasher, lock_account, username_for_new_account,
+    validate_password, validate_system_admin_password,
+)
 
 
 def main():
@@ -28,9 +32,13 @@ def main():
         return
     password=os.environ.get('CLASSBRIDGE_ADMIN_PASSWORD')
     if not password:
-        password=getpass.getpass('Administrator password (at least 12 characters): ')
+        password=getpass.getpass(
+            f'Business account password ({settings.password_min_length}–{settings.password_max_length} characters): ')
         if password!=getpass.getpass('Confirm password: '):raise SystemExit('Passwords do not match')
-    if len(password)<12:raise SystemExit('Password must contain at least 12 characters')
+    try:
+        validate_password(password)
+    except AccountError as exc:
+        raise SystemExit(str(exc)) from None
     initialize_database()
     with SessionLocal() as db:
         existing=db.query(User).filter_by(username=args.username).first()
@@ -50,10 +58,11 @@ def create_system_admin(username, reset):
         username = username_for_new_account(username)
         if not sys.stdin.isatty():
             raise SystemExit('System administrator passwords require an interactive terminal.')
-        password = getpass.getpass('System administrator password (12–200 characters): ')
+        password = getpass.getpass(
+            f'System administrator password ({SYSTEM_ADMIN_PASSWORD_MIN_LENGTH}–{PASSWORD_VERIFICATION_MAX_LENGTH} characters): ')
         if password != getpass.getpass('Confirm password: '):
             raise SystemExit('Passwords do not match')
-        validate_password(password)
+        validate_system_admin_password(password)
     except AccountError as exc:
         raise SystemExit(str(exc)) from None
     initialize_database()

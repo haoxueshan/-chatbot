@@ -8,10 +8,10 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.responses import RedirectResponse
 
-from app.config import settings
+from app.config import PASSWORD_VERIFICATION_MAX_LENGTH, settings
 from app.db import SessionLocal
 from app.models import Administrator, AdminLoginSession, now
-from app.services.accounts import DUMMY_HASH, PASSWORD_MAX, token_hash, verify_password
+from app.services.accounts import DUMMY_HASH, token_hash, verify_password
 
 COOKIE_NAME = 'classbridge_admin_session'
 FRAMEWORK_COOKIE = 'classbridge_admin_state'
@@ -94,7 +94,7 @@ class ClassBridgeAdminAuth(AuthenticationBackend):
     async def login(self, request):
         form = await checked_form(request, ('username', 'password'))
         username, password = form['username'], form['password']
-        if not (1 <= len(username) <= 100 and 1 <= len(password) <= PASSWORD_MAX):
+        if not (1 <= len(username) <= 100 and 1 <= len(password) <= PASSWORD_VERIFICATION_MAX_LENGTH):
             return False
         token = await run_in_threadpool(_login, username, password, request.cookies.get(COOKIE_NAME))
         if not token:

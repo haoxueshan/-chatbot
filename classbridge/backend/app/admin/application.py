@@ -9,10 +9,10 @@ from starlette.responses import RedirectResponse
 
 from app.admin.authentication import ClassBridgeAdminAuth, COOKIE_NAME, checked_form, csrf_token, get_admin
 from app.admin.views import AuditAdmin, DeletionAdmin, UserAdmin
-from app.config import settings
+from app.config import PASSWORD_VERIFICATION_MAX_LENGTH, settings
 from app.db import SessionLocal, engine
 from app.models import User, UserDeletionJob
-from app.services.accounts import AccountError, PASSWORD_MAX, UserManagementService, verify_password
+from app.services.accounts import AccountError, UserManagementService, verify_password
 from app.services.user_deletion import UserDeletionService, preview
 
 OPERATIONS = {
@@ -48,7 +48,7 @@ def _apply(cookie, action, target, form):
             raise HTTPException(403, '管理员凭证已失效')
         if 'admin_password' in form:
             password = form['admin_password']
-            if not 1 <= len(password) <= PASSWORD_MAX or not verify_password(administrator.password_hash, password):
+            if not 1 <= len(password) <= PASSWORD_VERIFICATION_MAX_LENGTH or not verify_password(administrator.password_hash, password):
                 raise AccountError('reauthentication_failed', '管理员密码有误', 403)
         deletion = UserDeletionService()
         if action == 'delete':
@@ -102,6 +102,9 @@ class ClassBridgeAdmin(Admin):
         return await self.templates.TemplateResponse(request, 'classbridge/operation.html', {
             **context, 'action': action, 'label': label, 'target': target,
             'back_identity': DeletionAdmin.identity if action == 'retry' else UserAdmin.identity,
+            'password_min_length': settings.password_min_length,
+            'password_max_length': settings.password_max_length,
+            'admin_password_max_length': PASSWORD_VERIFICATION_MAX_LENGTH,
         })
 
 

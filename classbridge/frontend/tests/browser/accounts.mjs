@@ -73,7 +73,8 @@ async function exercise(engine) {
   const directory = await mkdtemp(join(temporaryRoot, "classbridge-p9-browser-"));
   const port = await listenPort();
   const origin = `http://127.0.0.1:${port}`;
-  const password = randomUUID();
+  const password = randomUUID().slice(0, 8);
+  const adminPassword = randomUUID().repeat(3).slice(0, 100);
   const personalPassword = randomUUID();
   const temporaryPassword = randomUUID();
   const newPassword = randomUUID();
@@ -83,7 +84,8 @@ async function exercise(engine) {
     DATA_DIR: directory, ENVIRONMENT: "development", TASK_MODE: "local", STORAGE_BACKEND: "local",
     COOKIE_SECURE: "false", DASHSCOPE_API_KEY: "", SONIOX_API_KEY: "", ASR_DIAGNOSTICS_ENABLED: "false",
     REGISTRATION_ENABLED: "true", ADMIN_ENABLED: "true", ADMIN_ALLOWED_ORIGINS: origin, ALLOWED_ORIGINS: origin,
-    ADMIN_SESSION_SECRET: randomUUID(), P9_BROWSER_PASSWORD: password, P9_PORT: String(port),
+    ADMIN_SESSION_SECRET: randomUUID(), P9_BROWSER_PASSWORD: adminPassword, P9_PORT: String(port),
+    PASSWORD_MIN_LENGTH: "8", PASSWORD_MAX_LENGTH: "64",
     P9_FRONTEND_DIST: resolve(frontend, "dist"), PYTHONUTF8: "1",
   } });
   const exited = new Promise(done => { server.once("exit", done); server.once("error", done); });
@@ -128,7 +130,7 @@ async function exercise(engine) {
     const admin = await context.newPage();
     await admin.goto(origin + "/admin/");
     await admin.getByLabel("管理员用户名").fill("browser_manager");
-    await admin.getByLabel("管理员密码").fill(password);
+    await admin.getByLabel("管理员密码").fill(adminPassword);
     await admin.getByRole("button", { name: "登录", exact: true }).click();
     await admin.getByRole("link", { name: "用户管理" }).click();
     await admin.locator(".pagination").getByRole("link", { name: "2", exact: true }).click();
@@ -153,9 +155,9 @@ async function exercise(engine) {
     await admin.getByRole("link", { name: "启用账户" }).tap();
     await submitAdmin(admin, "确认启用账户", "/manage/enable");
     await admin.getByRole("link", { name: "重置密码" }).tap();
-    await admin.getByLabel("临时密码（12–200 字符）").fill(temporaryPassword);
+    await admin.getByLabel("临时密码（8–64 字符）").fill(temporaryPassword);
     await admin.getByLabel("确认临时密码").fill(temporaryPassword);
-    await admin.getByLabel("当前管理员密码").fill(password);
+    await admin.getByLabel("当前管理员密码").fill(adminPassword);
     await submitAdmin(admin, "确认重置密码", "/manage/reset");
     await page.reload();
     await page.getByLabel("用户名").fill(registration);
@@ -185,7 +187,7 @@ async function exercise(engine) {
     await admin.getByText("正式译文").waitFor();
     await admin.getByLabel("输入目标用户名确认").fill(registration);
     await admin.getByLabel("我确认此删除无法撤销").check();
-    await admin.getByLabel("当前管理员密码").fill(password);
+    await admin.getByLabel("当前管理员密码").fill(adminPassword);
     await submitAdmin(admin, "确认永久删除账户", "/manage/delete");
     await admin.waitForURL(/user-deletion-job\/details/);
     for (let i = 0; i < 12 && !await admin.getByText("已完成", { exact: true }).count(); i++) {
@@ -197,13 +199,13 @@ async function exercise(engine) {
     await admin.goto(origin + "/admin/user-deletion-job/list");
     await admin.getByRole("row").filter({ hasText: "清理失败" }).locator('a[href*="/details/"]').click();
     await admin.getByRole("link", { name: "重试清理" }).tap();
-    await admin.getByLabel("当前管理员密码").fill(password);
+    await admin.getByLabel("当前管理员密码").fill(adminPassword);
     await submitAdmin(admin, "确认重试文件及账户清理", "/manage/retry");
     await admin.goto(origin + "/admin/logout");
     await submitAdmin(admin, "确认退出", "/admin/logout");
     await admin.waitForURL(/\/admin\/login$/);
     await page.route("**/api/auth/registration-policy", route => route.fulfill({
-      json: { enabled: false, username_min_length: 3, username_max_length: 32, password_min_length: 12 },
+      json: { enabled: false, username_min_length: 3, username_max_length: 32, password_min_length: 8, password_max_length: 64 },
     }));
     await page.reload();
     await page.getByText("自主注册暂未开放。").waitFor();

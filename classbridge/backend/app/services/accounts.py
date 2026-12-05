@@ -10,13 +10,14 @@ from fastapi import HTTPException
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 
+from app.config import PASSWORD_VERIFICATION_MAX_LENGTH, settings
 from app.models import AdminAuditLog, LoginSession, User
 
 hasher = PasswordHasher()
 # A dummy hash ensures unknown usernames take the normal verification path.
 DUMMY_HASH = '$argon2id$v=19$m=65536,t=3,p=4$JRL/sI9wt/8eWkJM8yRHrQ$GfABgbNOuAMbCvwJKfzYgpQg63xfnwVYXsN/3Ho+5xs'
 USERNAME_MIN, USERNAME_MAX = 3, 32
-PASSWORD_MIN, PASSWORD_MAX = 12, 200
+SYSTEM_ADMIN_PASSWORD_MIN_LENGTH = 12
 FINALIZING = ('active', 'disabled', 'deleting', 'deletion_failed')
 ACCEPT_RESULTS = ('active', 'disabled')
 registration_hash_slots = BoundedSemaphore(2)
@@ -58,8 +59,16 @@ def username_for_new_account(value):
 
 
 def validate_password(password):
-    if not PASSWORD_MIN <= len(password) <= PASSWORD_MAX:
-        raise AccountError('invalid_password', '密码须为 12–200 个字符')
+    _validate_password(password, settings.password_min_length, settings.password_max_length)
+
+
+def validate_system_admin_password(password):
+    _validate_password(password, SYSTEM_ADMIN_PASSWORD_MIN_LENGTH, PASSWORD_VERIFICATION_MAX_LENGTH)
+
+
+def _validate_password(password, minimum, maximum):
+    if not minimum <= len(password) <= maximum:
+        raise AccountError('invalid_password', f'密码须为 {minimum}–{maximum} 个字符')
     try:
         password.encode('utf-8')
     except UnicodeError:

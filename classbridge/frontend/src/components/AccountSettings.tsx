@@ -2,6 +2,7 @@ import { useRef, useState, type FormEvent } from "react";
 import { useI18n } from "../i18n/I18nProvider";
 import type { TranslationKey } from "../i18n";
 import { ApiError, post } from "../lib/api";
+import { hasValidPasswordLength, passwordLimits, useRegistrationPolicy } from "../lib/passwordPolicy";
 import type { User } from "../lib/types";
 import { Dialog } from "./ui/dialog";
 import { LanguageSwitcher } from "./LanguageSwitcher";
@@ -22,24 +23,25 @@ export function AccountSettings({ user, close, logout, onSignedOut }: {
   const [confirmation, setConfirmation] = useState("");
   const [error, setError] = useState<TranslationKey>();
   const pending = useRef(false);
-  const limits = { min: 12, max: 200 };
+  const { policy, refreshPolicy } = useRegistrationPolicy(page === "password");
+  const limits = passwordLimits(policy);
   const dateTime = new Intl.DateTimeFormat(language, { dateStyle: "medium", timeStyle: "short" });
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (pending.current) return;
-    const length = [...password].length;
-    if (length < limits.min || length > limits.max) {
-      setError("account.passwordRule");
-      return;
-    }
-    if (confirmation !== password || password === current) {
-      setError(password === current ? "account.samePassword" : "account.passwordMismatch");
-      return;
-    }
     pending.current = true;
     setBusy(true);
     setError(undefined);
     try {
+      const latest = await refreshPolicy();
+      if (!hasValidPasswordLength(password, passwordLimits(latest))) {
+        setError("account.passwordRule");
+        return;
+      }
+      if (confirmation !== password || password === current) {
+        setError(password === current ? "account.samePassword" : "account.passwordMismatch");
+        return;
+      }
       await post("/auth/change-password", { current_password: current, new_password: password });
       onSignedOut("account.passwordChanged");
     } catch (failure) {
@@ -75,11 +77,13 @@ export function AccountSettings({ user, close, logout, onSignedOut }: {
           <input type="password" autoComplete="current-password" required value={current} onChange={e => setCurrent(e.target.value)} />
         </label>
         <label>{t("account.newPassword")}
-          <input type="password" autoComplete="new-password" required value={password} onChange={e => setPassword(e.target.value)} />
+          <input type="password" autoComplete="new-password" aria-describedby={policy ? "account-password-rule" : undefined}
+            required value={password} onChange={e => setPassword(e.target.value)} />
         </label>
-        <small className="muted">{t("account.passwordRule", limits)}</small>
+        {policy && <small id="account-password-rule" className="muted">{t("account.passwordRule", limits)}</small>}
         <label>{t("account.confirmPassword")}
-          <input type="password" autoComplete="new-password" required value={confirmation} onChange={e => setConfirmation(e.target.value)} />
+          <input type="password" autoComplete="new-password" aria-describedby={policy ? "account-password-rule" : undefined}
+            required value={confirmation} onChange={e => setConfirmation(e.target.value)} />
         </label>
         {error && <div className="error-box" role="alert">{t(error, limits)}</div>}
         <button className="primary" type="submit" disabled={busy}>{t(busy ? "account.saving" : "account.changePassword")}</button>

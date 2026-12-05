@@ -1,5 +1,6 @@
 from functools import lru_cache
 from pathlib import Path
+import re
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field, field_validator, model_validator
 from sqlalchemy.engine import make_url
@@ -9,6 +10,8 @@ from typing import Literal
 
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
+# Keep credentials issued under older policies verifiable after a policy change.
+PASSWORD_VERIFICATION_MAX_LENGTH = 200
 
 
 def sqlite_database_path(url):
@@ -32,6 +35,8 @@ class Settings(BaseSettings):
     secret_key: str = 'development-only-change-before-deployment'
     cookie_secure: bool = False
     registration_enabled: bool = False
+    password_min_length: int = Field(default=12, ge=8, le=PASSWORD_VERIFICATION_MAX_LENGTH)
+    password_max_length: int = Field(default=PASSWORD_VERIFICATION_MAX_LENGTH, ge=8, le=PASSWORD_VERIFICATION_MAX_LENGTH)
     admin_enabled: bool = False
     admin_allowed_origins: str = 'http://127.0.0.1:8000'
     admin_session_ttl_hours: int = Field(default=8, ge=1, le=24)
@@ -102,6 +107,19 @@ class Settings(BaseSettings):
     oss_region: str = 'cn-beijing'
     oss_access_key_id: str = Field(default='', repr=False)
     oss_access_key_secret: str = Field(default='', repr=False)
+
+    @field_validator('password_min_length', 'password_max_length', mode='before')
+    @classmethod
+    def parse_password_length(cls, value):
+        if type(value) is int or isinstance(value, str) and re.fullmatch(r'[+-]?[0-9]+', value.strip()):
+            return value
+        raise ValueError('Password length must be an integer')
+
+    @model_validator(mode='after')
+    def validate_password_lengths(self):
+        if self.password_min_length > self.password_max_length:
+            raise ValueError('PASSWORD_MIN_LENGTH must be <= PASSWORD_MAX_LENGTH')
+        return self
 
     @field_validator('database_url')
     @classmethod

@@ -31,6 +31,28 @@ Nginx的WebSocket头和超时依据[官方代理文档](https://nginx.org/en/doc
 
 外层面板Nginx也应对 `/api/storage/signed` 单独配置 `access_log off` 并保留相同代理目标，避免短期文件访问令牌被写入访问日志。仓库内层Nginx已禁用该路径日志。不要把完整带签名的URL复制到公开日志或聊天。
 
+### 调整普通用户密码长度
+
+首次发布此功能时更新 API 和前端。宝塔直接管理进程时，重新构建并发布 `frontend/dist`，再重启 API。使用仓库 Compose 的现有安装可从 `classbridge/` 执行 `docker compose --env-file .env -f deploy/compose.yaml up -d --no-deps --build api frontend`。此功能无需数据库迁移。
+
+日后在 `classbridge/.env` 中编辑以下两项，保留其他设置。未设置时默认 12–200，取值须满足 `8 <= PASSWORD_MIN_LENGTH <= PASSWORD_MAX_LENGTH <= 200`。
+
+```dotenv
+PASSWORD_MIN_LENGTH=8
+PASSWORD_MAX_LENGTH=200
+```
+
+- 宝塔直接管理 API 进程时，在面板重启该服务。进程环境中同名变量的优先级高于 `.env`。
+- 使用仓库 Compose 时，执行下列命令让 API 容器读取更新后的 `env_file`。Docker Compose 的 `restart` 会保留容器原有环境变量。若容器地址改变后内层 Nginx 仍指向旧地址，可执行 `docker compose --env-file .env -f deploy/compose.yaml exec frontend nginx -s reload`。 [Docker Compose restart](https://docs.docker.com/reference/cli/docker/compose/restart/) · [Compose 容器网络](https://docs.docker.com/compose/how-tos/networking/)
+
+```sh
+docker compose --env-file .env -f deploy/compose.yaml up -d --no-deps --no-build --force-recreate api
+```
+
+访问 `/api/health` 和 `/api/auth/registration-policy` 验证服务状态及实际长度。重新打开注册、改密和 SQLAdmin 重置页面即可看到新规则。日常调整无需重新构建前端。
+
+要恢复默认策略，删除这两个变量或设为 `12` 和 `200`，再按相同方式重启。若要回退代码，恢复上一版 API 与前端构建产物。两种回退方式均可继续使用当前数据库及已有凭据。
+
 ## 升级与数据库
 
 先备份，再更新源码并运行上述 `up -d --build`。手动迁移：

@@ -17,6 +17,8 @@
 | 配置 | 默认值 | 用途 |
 | --- | --- | --- |
 | `REGISTRATION_ENABLED` | `false` | 控制业务端自主注册 |
+| `PASSWORD_MIN_LENGTH` | `12` | 普通业务用户新密码的最少字符数 |
+| `PASSWORD_MAX_LENGTH` | `200` | 普通业务用户新密码的最多字符数 |
 | `ADMIN_ENABLED` | `false` | 控制 SQLAdmin 路由挂载 |
 | `ADMIN_ALLOWED_ORIGINS` | `http://127.0.0.1:8000` | 管理表单允许来源，逗号分隔的完整 Origin |
 | `ADMIN_SESSION_TTL_HOURS` | `8` | 管理员数据库凭证和管理 Cookie 的有效期 |
@@ -48,7 +50,8 @@ $py = "..\.venv\Scripts\python.exe"
 ## 注册、登录与账户维护
 
 - `GET /api/auth/registration-policy` 仅提供开放状态及公开长度规则。`POST /api/auth/register` 拒绝未知字段，注册成功返回公开资料并引导登录。业务账户的用户名先去除首尾空白，拒绝控制字符，接受 3–32 个英文字母、数字、下划线、连字符、汉字或韩文字母。唯一性按原字符串精确比较，区分大小写，采用数据库唯一约束。历史用户名继续按原值登录。
-- 新密码为 12–200 个 Unicode 字符，保留原始空白、大小写和字符形式。注册按来源每分钟 6 次，每进程最多两个注册请求同时计算 Argon2。凭证表单限制为 8 KiB，验证错误仅返回安全的错误代码和说明。
+- 普通业务用户的新密码默认为 12–200 个 Unicode 字符。可在 `classbridge/.env` 中设置整数长度，须满足 `8 <= PASSWORD_MIN_LENGTH <= PASSWORD_MAX_LENGTH <= 200`。注册、改密、后台重置和 `create-admin` 共用该范围。已有密码仍可按 1–200 字符验证，独立的 `create-system-admin` 始终要求 12–200 字符。
+- 密码保留原始空白、大小写和字符形式。注册按来源每分钟 6 次，每进程最多两个注册请求同时计算 Argon2。凭证表单限制为 8 KiB，验证错误仅返回安全的错误代码和说明。
 - 业务 `classbridge_session` 仍为七天、HttpOnly、SameSite=Strict 的随机令牌 Cookie。成功登录更新最近登录时间。业务工作台右上角可查看账户状态与日期、改密码和退出，支持简体中文、英文和韩语。
 - `POST /api/auth/change-password` 要求当前密码正确且新密码不同。事务中更新密码、清除强制改密标志并撤销全部旧凭证。管理员重置后，临时密码登录只开放个人资料、改密和退出。业务 HTTP 和 WebSocket 都检查这一限制。
 - 管理员使用独立的 `administrators`、`admin_login_sessions` 和 `classbridge_admin_session`。数据库只存令牌哈希，每次管理请求核验启用状态和有效期。`classbridge_admin_state` 只存签名辅助状态和提示信息。两枚管理 Cookie 均使用 `Path=/admin`、HttpOnly、SameSite=Strict，生产开启 Secure，省略 Domain。两个系统可在同一浏览器各自退出。

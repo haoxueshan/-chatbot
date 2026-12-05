@@ -1,6 +1,11 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
 import re
+import shutil
+import subprocess
+import sys
 from threading import Event
 from time import monotonic
 
@@ -105,9 +110,9 @@ def csrf(browser, path):
     return match[1]
 
 
-def admin_signin(browser):
+def admin_signin(browser, password=PASSWORD):
     token = csrf(browser, '/admin/login')
-    response = browser.post('/admin/login', data={'username': 'manager', 'password': PASSWORD, 'csrf': token},
+    response = browser.post('/admin/login', data={'username': 'manager', 'password': password, 'csrf': token},
                             follow_redirects=False)
     assert response.status_code == 303
     cookie = next(line for line in response.headers.get_list('set-cookie') if line.startswith(authentication.COOKIE_NAME))
@@ -126,10 +131,159 @@ def operation(browser, user_id, action, **fields):
     return browser.post(route, data=data, follow_redirects=False)
 
 
+def isolated_password_policy(tmp_path, env_contents, code):
+    backend = Path(__file__).resolve().parents[1]
+    isolated_app = tmp_path / 'backend' / 'app'
+    isolated_app.mkdir(parents=True)
+    # Preserve the real Settings dotenv lookup relative to config.py without reading or editing the project's .env.
+    shutil.copyfile(backend / 'app' / 'config.py', isolated_app / 'config.py')
+    (tmp_path / '.env').write_text(env_contents, encoding='utf-8')
+    settings_keys = {name.upper() for name in type(settings).model_fields}
+    env = {key: value for key, value in os.environ.items() if key.upper() not in settings_keys}
+    bootstrap = f'import app, sys\napp.__path__.insert(0, {str(isolated_app)!r})\nsys.path.insert(0, "tests")\n'
+    return subprocess.run([sys.executable, '-X', 'utf8', '-c', bootstrap + code],
+                          cwd=backend, env=env, capture_output=True, encoding='utf-8', timeout=90)
+
+
+def test_password_policy_defaults_without_env_values(tmp_path):
+    result = isolated_password_policy(tmp_path, '', '''
+from app.api.auth import registration_policy
+assert registration_policy() == {
+    'enabled': False, 'username_min_length': 3, 'username_max_length': 32,
+    'password_min_length': 12, 'password_max_length': 200,
+}
+''')
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(('env_contents', 'error'), [
+    ('PASSWORD_MIN_LENGTH=abc', 'password_min_length'),
+    ('PASSWORD_MIN_LENGTH=8.0', 'password_min_length'),
+    ('PASSWORD_MAX_LENGTH=64.5', 'password_max_length'),
+    ('PASSWORD_MIN_LENGTH=-1', 'password_min_length'),
+    ('PASSWORD_MAX_LENGTH=-1', 'password_max_length'),
+    ('PASSWORD_MIN_LENGTH=7', 'password_min_length'),
+    ('PASSWORD_MAX_LENGTH=201', 'password_max_length'),
+    ('PASSWORD_MIN_LENGTH=65\nPASSWORD_MAX_LENGTH=64', 'PASSWORD_MIN_LENGTH must be <= PASSWORD_MAX_LENGTH'),
+])
+def test_invalid_password_policy_prevents_startup(tmp_path, env_contents, error):
+    result = isolated_password_policy(tmp_path, env_contents, 'from app.main import app')
+    assert result.returncode != 0 and 'ValidationError' in result.stderr and error in result.stderr, result.stderr
+
+
+def test_configured_password_policy_in_fresh_process(tmp_path):
+    result = isolated_password_policy(tmp_path, f'''
+DATABASE_URL=sqlite:///./password-policy.db
+DATA_DIR="{tmp_path.as_posix()}"
+REGISTRATION_ENABLED=true
+ADMIN_ENABLED=true
+ADMIN_SESSION_SECRET=dedicated-password-policy-test-key
+ADMIN_ALLOWED_ORIGINS={ORIGIN}
+ALLOWED_ORIGINS={ORIGIN}
+PASSWORD_MIN_LENGTH=8
+PASSWORD_MAX_LENGTH=64
+''', 'from test_p9_accounts import exercise_configured_password_policy\nexercise_configured_password_policy()')
+    assert result.returncode == 0, result.stderr
+
+
+def exercise_configured_password_policy():
+    from app import cli, db_schema
+    from app.db import SessionLocal, init_db
+
+    # The isolated config supplies the database path. Migrations live in the checkout.
+    db_schema.BACKEND_DIR = Path(__file__).resolve().parents[1]
+    init_db()
+    legacy = 'L' * 100
+    legacy_hash = hasher.hash(legacy)
+    with SessionLocal.begin() as db:
+        db.add_all([
+            Administrator(username='manager', password_hash=legacy_hash),
+            User(username='legacy', password_hash=legacy_hash, settings={'fixture': True}),
+            User(username='temporary', password_hash=legacy_hash, must_change_password=True),
+        ])
+
+    browser, admin = (TestClient(main.app, base_url=ORIGIN, headers={'Origin': ORIGIN}) for _ in range(2))
+    assert browser.get('/api/auth/registration-policy').json() == {
+        'enabled': True, 'username_min_length': 3, 'username_max_length': 32,
+        'password_min_length': 8, 'password_max_length': 64,
+    }
+    for length, expected in ((7, 422), (8, 201), (64, 201), (65, 422)):
+        result = browser.post('/api/auth/register', json={'username': f'student{length}', 'password': 'r' * length})
+        assert result.status_code == expected, result.text
+
+    def login(username, password):
+        response = browser.post('/api/auth/login', json={'username': username, 'password': password})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def change(current, new):
+        return browser.post('/api/auth/change-password', json={'current_password': current, 'new_password': new})
+
+    assert not login('legacy', legacy)['must_change_password']
+    with SessionLocal() as db:
+        saved = db.scalar(select(User).where(User.username == 'legacy'))
+        assert saved.password_hash == legacy_hash and saved.settings == {'fixture': True}
+    assert change(legacy, 'a' * 7).status_code == 422
+    assert change(legacy, 'a' * 65).status_code == 422
+    assert change(legacy, 'a' * 8).status_code == 200
+    assert browser.get('/api/auth/me').status_code == 401
+    user_id = login('legacy', 'a' * 8)['id']
+
+    assert login('temporary', legacy)['must_change_password']
+    assert browser.get('/api/sessions').status_code == 403
+    assert change(legacy, 'b' * 64).status_code == 200
+    assert not login('temporary', 'b' * 64)['must_change_password']
+
+    admin_signin(admin, legacy)
+    assert admin.get('/api/auth/me').status_code == 401
+    form = admin.get(f'/admin/accounts/{user_id}/manage/reset')
+    assert form.status_code == 200 and '临时密码（8–64 字符）' in form.text
+    for name in ('password', 'confirm_password'):
+        assert re.search(rf'name="{name}"[^>]*minlength="8" maxlength="64"', form.text)
+    assert re.search(r'name="admin_password"[^>]*maxlength="200"', form.text)
+    for length, expected in ((7, 400), (65, 400), (64, 303)):
+        password = 't' * length
+        response = operation(admin, user_id, 'reset', password=password, confirm_password=password, admin_password=legacy)
+        assert response.status_code == expected, response.text
+        if expected == 400:
+            assert '密码须为 8–64 个字符' in response.text
+    assert login('legacy', 't' * 64)['must_change_password']
+    assert change('t' * 64, 'c' * 8).status_code == 200
+    assert not login('legacy', 'c' * 8)['must_change_password']
+    with SessionLocal() as db:
+        assert db.get(User, user_id).settings == {'fixture': True}
+        assert list(db.scalars(select(AdminAuditLog.action).where(AdminAuditLog.target_user_id == user_id))) == ['reset']
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(cli.sys.stdin, 'isatty', lambda: True)
+        patch.setattr(cli.getpass, 'getpass', lambda _: 's' * 8)
+        with pytest.raises(SystemExit, match='12–200'):
+            cli.create_system_admin('new_manager', reset=False)
+        patch.setattr(cli.getpass, 'getpass', lambda _: legacy)
+        cli.create_system_admin('new_manager', reset=False)
+
+        patch.setattr(cli.sys, 'argv', ['cli', 'create-admin', '--username', 'cli_user'])
+        patch.setenv('CLASSBRIDGE_ADMIN_PASSWORD', 'd' * 7)
+        with pytest.raises(SystemExit, match='8–64'):
+            cli.main()
+        patch.setenv('CLASSBRIDGE_ADMIN_PASSWORD', 'd' * 8)
+        cli.main()
+        login('cli_user', 'd' * 8)
+        cli.sys.argv.append('--reset-password')
+        patch.setenv('CLASSBRIDGE_ADMIN_PASSWORD', 'e' * 65)
+        with pytest.raises(SystemExit, match='8–64'):
+            cli.main()
+        patch.setenv('CLASSBRIDGE_ADMIN_PASSWORD', 'e' * 64)
+        cli.main()
+        assert browser.get('/api/auth/me').status_code == 401
+        login('cli_user', 'e' * 64)
+
+
 def test_registration_validation_limit_and_concurrency(p9, monkeypatch):
     browser = client(p9)
     assert browser.get('/api/auth/registration-policy').json() == {
-        'enabled': True, 'username_min_length': 3, 'username_max_length': 32, 'password_min_length': 12}
+        'enabled': True, 'username_min_length': 3, 'username_max_length': 32,
+        'password_min_length': settings.password_min_length, 'password_max_length': settings.password_max_length}
     monkeypatch.setattr(settings, 'registration_enabled', False)
     assert browser.post('/api/auth/register', json={'username': 'manager', 'password': PASSWORD}).status_code == 403
     monkeypatch.setattr(settings, 'registration_enabled', True)

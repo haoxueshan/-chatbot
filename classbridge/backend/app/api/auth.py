@@ -7,11 +7,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session as DBSession
 
-from app.config import settings
+from app.config import PASSWORD_VERIFICATION_MAX_LENGTH, settings
 from app.db import get_db
 from app.models import LoginSession, User, now
 from app.services.accounts import (
-    AccountError, DUMMY_HASH, PASSWORD_MAX, PASSWORD_MIN, USERNAME_MAX, USERNAME_MIN,
+    AccountError, DUMMY_HASH, USERNAME_MAX, USERNAME_MIN,
     RegistrationService, hasher, lock_account, revoke_sessions, token_hash, utc, validate_password, verify_password,
 )
 
@@ -54,26 +54,33 @@ class AuthBody(BaseModel):
     model_config = ConfigDict(strict=True, extra='forbid', hide_input_in_errors=True)
 
 
+ExistingPassword = Annotated[str, Field(min_length=1, max_length=PASSWORD_VERIFICATION_MAX_LENGTH, repr=False)]
+NewPassword = Annotated[str, Field(
+    min_length=settings.password_min_length, max_length=settings.password_max_length, repr=False,
+)]
+
+
 class LoginBody(BaseModel):
     model_config = ConfigDict(hide_input_in_errors=True)
     username: Annotated[str, Field(min_length=1, max_length=100)]
-    password: Annotated[str, Field(min_length=1, max_length=PASSWORD_MAX, repr=False)]
+    password: ExistingPassword
 
 
 class RegisterBody(AuthBody):
     username: Annotated[str, Field(min_length=1, max_length=100)]
-    password: Annotated[str, Field(min_length=PASSWORD_MIN, max_length=PASSWORD_MAX, repr=False)]
+    password: NewPassword
 
 
 class ChangePasswordBody(AuthBody):
-    current_password: Annotated[str, Field(min_length=1, max_length=PASSWORD_MAX, repr=False)]
-    new_password: Annotated[str, Field(min_length=PASSWORD_MIN, max_length=PASSWORD_MAX, repr=False)]
+    current_password: ExistingPassword
+    new_password: NewPassword
 
 
 @router.get('/registration-policy')
 def registration_policy():
     return {'enabled': settings.registration_enabled, 'username_min_length': USERNAME_MIN,
-            'username_max_length': USERNAME_MAX, 'password_min_length': PASSWORD_MIN}
+            'username_max_length': USERNAME_MAX, 'password_min_length': settings.password_min_length,
+            'password_max_length': settings.password_max_length}
 
 
 @router.post('/register', status_code=201)

@@ -245,6 +245,92 @@ function json(data: unknown) {
   });
 }
 
+test("registration and forced password change use fresh limits in Chinese, English and Korean", async () => {
+  const { Login } = await import("../src/components/Login.tsx");
+  const { AccountSettings } = await import("../src/components/AccountSettings.tsx");
+  const { I18nProvider } = await import("../src/i18n/I18nProvider.tsx");
+  const policy = { enabled: true, username_min_length: 3, username_max_length: 32,
+    password_min_length: 8, password_max_length: 64 };
+  const user = { id: "student", username: "student", status: "active" as const, must_change_password: true,
+    created_at: "2026-11-02T00:00:00Z", last_login_at: null };
+  const calls: Array<[string, unknown]> = [];
+  const signedOut: string[] = [];
+  const legacy = "L".repeat(100);
+  globalThis.fetch = async (url, init) => {
+    const path = String(url);
+    if (path.endsWith("/registration-policy")) {
+      assert.equal(init?.cache, "no-store");
+      return json(policy);
+    }
+    calls.push([path, JSON.parse(String(init?.body))]);
+    return json(user);
+  };
+  const view = await mount(h(I18nProvider, { children: h(Login, { done() {} }) }));
+  const language = async (value: string) => {
+    const select = view.container.querySelector<HTMLSelectElement>(".language-switcher select")!;
+    await act(async () => {
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+  };
+  const input = async (selector: string, value: string) => {
+    const field = view.container.querySelector<HTMLInputElement>(selector)!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, "value")!.set!.call(field, value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  };
+  const submit = async () => act(async () => {
+    view.container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  const checkLanguages = async (id: string) => {
+    for (const [locale, message] of [
+      ["en", "Use 8–64 characters for your password."],
+      ["ko", "비밀번호는 8~64자로 입력하세요."],
+      ["zh-CN", "密码须为 8–64 个字符。"],
+    ]) {
+      await language(locale);
+      assert.equal(view.container.querySelector(`#${id}`)?.textContent, message);
+      assert.equal(view.container.querySelector('[role="alert"]')?.textContent, message);
+    }
+    assert.equal(view.container.querySelectorAll(`input[aria-describedby="${id}"]`).length, 2);
+  };
+
+  await language("zh-CN");
+  await input('input[autocomplete="username"]', user.username);
+  await input('input[autocomplete="current-password"]', legacy);
+  await submit();
+  assert.deepEqual(calls.shift(), ["/api/auth/login", { username: user.username, password: legacy }]);
+  await click("没有账户？立即注册");
+  await input('input[autocomplete="new-password"]', "x".repeat(65));
+  await submit();
+  await checkLanguages("registration-password-rule");
+  assert.deepEqual(calls, []);
+  await input('input[autocomplete="new-password"]', "x".repeat(8));
+  await input('label:last-of-type input[autocomplete="new-password"]', "x".repeat(8));
+  await submit();
+  assert.deepEqual(calls.shift(), ["/api/auth/register", { username: user.username, password: "x".repeat(8) }]);
+
+  await view.render(h(I18nProvider, { children: h(AccountSettings, {
+    user, close() {}, logout() {}, onSignedOut: message => signedOut.push(message),
+  }) }));
+  await input('input[autocomplete="current-password"]', legacy);
+  await input('input[autocomplete="new-password"]', "y".repeat(7));
+  await submit();
+  await checkLanguages("account-password-rule");
+  assert.deepEqual(calls, []);
+
+  policy.password_min_length = 9;
+  policy.password_max_length = 80;
+  const next = "y".repeat(80);
+  await input('input[autocomplete="new-password"]', next);
+  await input('label:last-of-type input[autocomplete="new-password"]', next);
+  await submit();
+  assert.equal(view.container.querySelector("#account-password-rule")?.textContent, "密码须为 9–80 个字符。");
+  assert.deepEqual(calls, [["/api/auth/change-password", { current_password: legacy, new_password: next }]]);
+  assert.deepEqual(signedOut, ["account.passwordChanged"]);
+});
+
 test("Q&A posts immediately, guards duplicate submits and retries the same bubble", async () => {
   const calls: any[] = [];
   const queue: Array<(response: Response) => void> = [];

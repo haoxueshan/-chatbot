@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import {
   ArrowRight,
   AudioLines,
@@ -8,18 +8,12 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import { ApiError, post, request } from "../lib/api";
+import { ApiError, post } from "../lib/api";
+import { hasValidPasswordLength, passwordLimits, useRegistrationPolicy } from "../lib/passwordPolicy";
 import type { User } from "../lib/types";
 import { LanguageSwitcher } from "./LanguageSwitcher";
 import { useI18n } from "../i18n/I18nProvider";
 import type { TranslationKey } from "../i18n";
-
-interface RegistrationPolicy {
-  enabled: boolean;
-  username_min_length: number;
-  username_max_length: number;
-  password_min_length: number;
-}
 
 export function Login({ done }: { done: (u: User) => void }) {
   const { t } = useI18n();
@@ -30,17 +24,11 @@ export function Login({ done }: { done: (u: User) => void }) {
     [notice, setNotice] = useState<TranslationKey>(),
     [busy, setBusy] = useState(false),
     [registering, setRegistering] = useState(false),
-    [show, setShow] = useState(false),
-    [policy, setPolicy] = useState<RegistrationPolicy>();
+    [show, setShow] = useState(false);
+  const { policy, setPolicy, refreshPolicy } = useRegistrationPolicy();
   const pending = useRef(false);
   const usernameLimits = { min: policy?.username_min_length ?? 3, max: policy?.username_max_length ?? 32 };
-  const passwordLimits = { min: policy?.password_min_length ?? 12, max: 200 };
-  useEffect(() => {
-    const controller = new AbortController();
-    void request<RegistrationPolicy>("/auth/registration-policy", { signal: controller.signal })
-      .then(setPolicy).catch(() => {});
-    return () => controller.abort();
-  }, []);
+  const limits = passwordLimits(policy);
   const changeMode = (next: boolean) => {
     setRegistering(next);
     setPassword("");
@@ -62,14 +50,6 @@ export function Login({ done }: { done: (u: User) => void }) {
         setError("account.usernameRule");
         return;
       }
-      if ([...password].length < passwordLimits.min || [...password].length > passwordLimits.max) {
-        setError("account.passwordRule");
-        return;
-      }
-      if (password !== confirmation) {
-        setError("account.passwordMismatch");
-        return;
-      }
     }
     pending.current = true;
     setBusy(true);
@@ -77,6 +57,19 @@ export function Login({ done }: { done: (u: User) => void }) {
     setNotice(undefined);
     try {
       if (registering) {
+        const latest = await refreshPolicy();
+        if (!latest.enabled) {
+          changeMode(false);
+          return;
+        }
+        if (!hasValidPasswordLength(password, passwordLimits(latest))) {
+          setError("account.passwordRule");
+          return;
+        }
+        if (password !== confirmation) {
+          setError("account.passwordMismatch");
+          return;
+        }
         const account = await post<User>("/auth/register", { username, password });
         changeMode(false);
         setUsername(account.username);
@@ -88,7 +81,7 @@ export function Login({ done }: { done: (u: User) => void }) {
       const code = err instanceof ApiError ? err.code : undefined;
       if (code === "registration_disabled" && policy) {
         changeMode(false);
-        setPolicy({ ...policy, enabled: false });
+        setPolicy(current => current && { ...current, enabled: false });
       } else {
         setError(code === "username_taken" ? "account.usernameTaken"
           : code === "invalid_username" ? "account.usernameRule"
@@ -186,11 +179,12 @@ export function Login({ done }: { done: (u: User) => void }) {
                 onChange={(e) => setPassword(e.target.value)}
               />
             </label>
-            {registering && <small id="registration-password-rule" className="muted">{t("account.passwordRule", passwordLimits)}</small>}
+            {registering && <small id="registration-password-rule" className="muted">{t("account.passwordRule", limits)}</small>}
             {registering && <>
               <label>
                 {t("account.confirmPassword")}
                 <input type={show ? "text" : "password"} autoComplete="new-password" required
+                  aria-describedby="registration-password-rule"
                   value={confirmation} onChange={e => setConfirmation(e.target.value)} />
               </label>
               <button type="button" className="secondary" aria-pressed={show} onClick={() => setShow(!show)}>
@@ -199,7 +193,7 @@ export function Login({ done }: { done: (u: User) => void }) {
             </>}
             {error && (
               <div role="alert" className="error-box">
-                {t(error, error === "account.usernameRule" ? usernameLimits : passwordLimits)}
+                {t(error, error === "account.usernameRule" ? usernameLimits : limits)}
               </div>
             )}
             <button className="primary full" disabled={busy}>
@@ -210,7 +204,12 @@ export function Login({ done }: { done: (u: User) => void }) {
           <div className="login-note">
             <ShieldCheck size={17} />
             {policy?.enabled
-              ? <button type="button" className="secondary" disabled={busy} onClick={() => changeMode(!registering)}>
+              ? <button type="button" className="secondary" disabled={busy} onClick={() => {
+                  changeMode(!registering);
+                  if (!registering) void refreshPolicy().then(latest => {
+                    if (!latest.enabled) changeMode(false);
+                  }).catch(() => {});
+                }}>
                   {t(registering ? "account.backToLogin" : "account.register")}
                 </button>
               : policy && <p>{t("account.registrationClosed")}</p>}
